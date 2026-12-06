@@ -430,6 +430,11 @@ RATE_LIMIT_REQUESTS_PER_MINUTE = int(
 FEEDBACK_PER_HOUR = int(os.getenv("FEEDBACK_PER_HOUR", "10"))
 NEWSLETTER_PER_HOUR_PER_IP = int(os.getenv("NEWSLETTER_PER_HOUR_PER_IP", "5"))
 
+# AI Detector (Plagiarism Checker) checks per day, same for every plan.
+# Counted server-side (see _reserve_detector) so the device clock
+# cannot reset it; the detector itself still runs locally in the browser.
+AI_DETECTOR_DAILY_LIMIT = 2
+
 # Plan -> (generation calls/day, transcription minutes/day). The free
 # entry tracks the env-var limits above; Pro is fixed at 150/280 (the
 # free limits no longer scale to Pro by a whole-number multiplier).
@@ -524,6 +529,7 @@ def _usage_for(uid):
             "date": today,
             "generation": 0,
             "transcription_minutes": 0.0,
+            "detector": 0,
             "feedback": {},
         }
         _daily_usage[uid] = entry
@@ -889,6 +895,61 @@ def estimate_audio_minutes(file_bytes, extension):
         except Exception:
             pass
     return round(len(file_bytes) * 8 / 160000 / 60.0, 2)
+
+
+def _read_detector_usage(uid):
+    """Today's detector checks used, Firestore first, memory fallback.
+
+    A missing day doc reads as 0 and is never created.
+    """
+    if _firestore_available():
+        try:
+            snapshot = _usage_doc_ref(uid).get()
+            if snapshot is None or not snapshot.exists:
+                return 0
+            return int((snapshot.to_dict() or {}).get("detector") or 0)
+        except Exception as error:
+            print(f"[Quotas] Firestore detector read failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        return _usage_for(uid)["detector"]
+
+
+def _reserve_detector_firestore(uid, limit):
+    """Atomically reserve one detector check. True if reserved, False
+    if already at the limit. Raises on Firestore errors."""
+    ref = _usage_doc_ref(uid)
+
+    def _reserve(transaction, doc_ref, det_limit):
+        snapshot = doc_ref.get(transaction=transaction)
+        data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        used = int(data.get("detector") or 0)
+        if used >= det_limit:
+            return False
+        transaction.set(doc_ref, {"detector": used + 1}, merge=True)
+        return True
+
+    return _run_transaction(_reserve, ref, limit)
+
+
+def _reserve_detector(uid):
+    """Reserve one detector check; returns "firestore" / "memory" on
+    success, None when at the limit. A Firestore failure falls back to
+    the in-memory counter for this request — never unlimited. There is
+    no refund: the frontend runs the local detector immediately after
+    a 200, so the reservation IS the consumption."""
+    if _firestore_available():
+        try:
+            if _reserve_detector_firestore(uid, AI_DETECTOR_DAILY_LIMIT):
+                return "firestore"
+            return None
+        except Exception as error:
+            print(f"[Quotas] Firestore detector reserve failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        entry = _usage_for(uid)
+        if entry["detector"] >= AI_DETECTOR_DAILY_LIMIT:
+            return None
+        entry["detector"] += 1
+        return "memory"
 
 
 def check_transcription_quota(uid, audio_minutes):
@@ -2701,6 +2762,7 @@ def quota_status():
     plan = _get_user_plan(uid)
     generation_limit, transcription_limit = _plan_limits(plan)
     used_generation, used_minutes = _read_daily_usage(uid)
+    used_detector = _read_detector_usage(uid)
     return jsonify({
         "success": True,
         "plan": plan,
@@ -2716,8 +2778,36 @@ def quota_status():
                 max(0.0, float(transcription_limit) - float(used_minutes)), 2
             ),
         },
+        "detector": {
+            "used": int(used_detector),
+            "limit": int(AI_DETECTOR_DAILY_LIMIT),
+            "remaining": max(0, int(AI_DETECTOR_DAILY_LIMIT) - int(used_detector)),
+        },
         "resets_at": _next_midnight_utc_iso(),
     })
+
+
+@app.route("/api/detector-check", methods=["POST"])
+@require_auth
+def detector_check():
+    """Reserve one AI Detector (Plagiarism Checker) check for today.
+
+    The detector itself runs locally in the browser, but its 2/day
+    limit is counted here, on the server clock (UTC day in Firestore),
+    so changing the device clock cannot reset it. Signed-out users
+    cannot call this (no uid) and keep the localStorage counter.
+    The reservation is the consumption: the frontend runs the local
+    detector immediately after a 200, so there is no refund path.
+    """
+    uid = g.firebase_uid
+    if _reserve_detector(uid) is None:
+        return _quota_exceeded_response(
+            "Daily Plagiarism Checker limit reached "
+            f"({AI_DETECTOR_DAILY_LIMIT} checks/day). Try again tomorrow. Upgrade your Plan",
+            _seconds_until_midnight_utc(),
+        )
+    remaining = AI_DETECTOR_DAILY_LIMIT - _read_detector_usage(uid)
+    return jsonify({"success": True, "remaining": max(0, int(remaining))})
 
 
 # ============================================================
