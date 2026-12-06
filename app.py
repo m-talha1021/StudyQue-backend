@@ -2729,7 +2729,11 @@ def quota_status():
     methods=["POST"]
 )
 @require_auth
-@enforce_generation_quota
+# Uploading study material costs no quota (product decision): document
+# text extraction and language detection are local parsing, so a user
+# whose daily AI calls are used up can still upload files and read them.
+# Image OCR does use a Gemini call, but it is not counted either; the
+# per-IP rate limit still guards abuse.
 def process_material():
 
     try:
