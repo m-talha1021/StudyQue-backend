@@ -383,13 +383,25 @@ def require_owner(route):
 
 
 # ============================================================
-# PER-USER QUOTAS + RATE LIMITS (in-memory — see note below)
+# PER-USER QUOTAS + RATE LIMITS (Firestore-backed, in-memory fallback)
 # ============================================================
-# NOTE: usage is stored in process memory only. It resets on cold start /
-# redeploy and is per-instance on Vercel, so a burst spread across many
-# serverless instances can exceed these numbers. That is acceptable for
-# Phase 1: it stops casual abuse and single-user key-burning. A durable
-# store (Firestore/Redis) is the Phase 2 upgrade if abuse becomes real.
+# NOTE: daily generation / transcription usage lives in Firestore at
+# users/{uid}/usage/{YYYY-MM-DD} (UTC day), fields `generation` (int)
+# and `transcription_minutes` (float). A call reserves its quota in ONE
+# Firestore transaction (read the day doc, verify under the limit,
+# write the incremented value) BEFORE any provider call, so concurrent
+# requests across Vercel instances cannot overshoot the limit; if the
+# call then fails (non-2xx or exception) the reservation is refunded
+# in a follow-up transaction, so failed calls never consume quota.
+# When Firestore is unavailable for a quota read/write, that request
+# falls back to the process-memory counter below (with a loud [Quotas]
+# log line) and never fails open to unlimited. The in-memory counter
+# is only a fallback now — it still resets on cold start / redeploy
+# and is per-instance, so it is weaker than Firestore, but it keeps
+# enforcement alive during a Firestore outage.
+# Feedback (per-hour, per-user) and the per-IP newsletter / rate
+# limits deliberately stay in-memory; they are not quota and do not
+# need durability.
 #
 # Limits (overridable by env var) — these are the FREE plan limits:
 #   QUOTA_GENERATION_PER_DAY              5 AI calls/day/user (material,
@@ -485,12 +497,27 @@ def _seconds_until_midnight_utc():
     return max(1, int((midnight - now).total_seconds()))
 
 
+def _today_utc_date_str():
+    """Today's UTC date as YYYY-MM-DD (the quota day). One helper so
+    tests can fake the date in one place."""
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _next_midnight_utc_iso():
+    """Next UTC midnight as an ISO 8601 timestamp (when quota resets)."""
+    now = datetime.now(timezone.utc)
+    midnight = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return midnight.isoformat()
+
+
 def _usage_for(uid):
     """Return today's usage entry for uid, resetting it on a new UTC day.
 
     Callers must hold _usage_lock.
     """
-    today = datetime.now(timezone.utc).date().isoformat()
+    today = _today_utc_date_str()
     entry = _daily_usage.get(uid)
     if entry is None or entry.get("date") != today:
         entry = {
@@ -503,6 +530,212 @@ def _usage_for(uid):
         if len(_daily_usage) > _MAX_TRACKED_USERS:
             _daily_usage.pop(next(iter(_daily_usage)))
     return entry
+
+
+def _firestore_available():
+    """True when a Firestore client exists to back quota reads/writes."""
+    return firebase_firestore is not None and _FIRESTORE_CLIENT is not None
+
+
+def _usage_doc_ref(uid, date_str=None):
+    """Firestore ref for one user's quota day doc.
+
+    users/{uid}/usage/{YYYY-MM-DD} (UTC day)."""
+    return (
+        _FIRESTORE_CLIENT.collection("users")
+        .document(uid)
+        .collection("usage")
+        .document(date_str or _today_utc_date_str())
+    )
+
+
+def _read_usage_from_firestore(uid):
+    """Today's (generation, transcription_minutes) from Firestore.
+
+    A missing day doc reads as (0, 0.0) and is NOT created. Raises on
+    any Firestore error so the caller can fall back to memory."""
+    snapshot = _usage_doc_ref(uid).get()
+    if snapshot is None or not snapshot.exists:
+        return (0, 0.0)
+    data = snapshot.to_dict() or {}
+    return (int(data.get("generation") or 0), float(data.get("transcription_minutes") or 0.0))
+
+
+def _read_daily_usage(uid):
+    """Today's (generation, transcription_minutes), Firestore first.
+
+    Same read the quota checks and GET /api/quota use. On any Firestore
+    failure, fall back to the in-memory counter for this request."""
+    if _firestore_available():
+        try:
+            return _read_usage_from_firestore(uid)
+        except Exception as error:
+            print(f"[Quotas] Firestore usage read failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        entry = _usage_for(uid)
+        return (entry["generation"], entry["transcription_minutes"])
+
+
+def _run_transaction(fn, *args, **kwargs):
+    """Run fn(transaction, *args, **kwargs) in one Firestore transaction.
+
+    Thin seam: tests replace app.firebase_firestore with a fake whose
+    transactional decorator just serialises the call, so the fake
+    exercises the real reserve/refund bodies below. In production this
+    is the real firebase_admin.firestore.transactional, which retries
+    on contention — fn must stay read-then-conditional-write.
+    """
+    transaction = _FIRESTORE_CLIENT.transaction()
+    return firebase_firestore.transactional(fn)(transaction, *args, **kwargs)
+
+
+def _reserve_generation_firestore(uid, limit):
+    """Atomically reserve one generation call. True if reserved, False
+    if already at the limit. Raises on Firestore errors."""
+    ref = _usage_doc_ref(uid)
+
+    def _reserve(transaction, doc_ref, gen_limit):
+        snapshot = doc_ref.get(transaction=transaction)
+        data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        used = int(data.get("generation") or 0)
+        minutes = float(data.get("transcription_minutes") or 0.0)
+        if used >= gen_limit:
+            return False
+        transaction.set(
+            doc_ref,
+            {"generation": used + 1, "transcription_minutes": minutes},
+            merge=True,
+        )
+        return True
+
+    return _run_transaction(_reserve, ref, limit)
+
+
+def _refund_generation_firestore(uid):
+    """Decrement today's generation count by one, clamped at >= 0."""
+    ref = _usage_doc_ref(uid)
+
+    def _refund(transaction, doc_ref):
+        snapshot = doc_ref.get(transaction=transaction)
+        if not snapshot.exists:
+            return
+        data = snapshot.to_dict() or {}
+        used = int(data.get("generation") or 0)
+        if used <= 0:
+            return
+        transaction.set(doc_ref, {"generation": used - 1}, merge=True)
+
+    _run_transaction(_refund, ref)
+
+
+def _reserve_generation(uid, limit):
+    """Reserve one generation call; returns "firestore" / "memory" on
+    success, None when at the limit. A Firestore failure falls back to
+    the in-memory counter for this request — never unlimited."""
+    if _firestore_available():
+        try:
+            if _reserve_generation_firestore(uid, limit):
+                return "firestore"
+            return None
+        except Exception as error:
+            print(f"[Quotas] Firestore generation reserve failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        entry = _usage_for(uid)
+        if entry["generation"] >= limit:
+            return None
+        entry["generation"] += 1
+        return "memory"
+
+
+def _refund_generation(uid, backend):
+    """Undo a reservation made by _reserve_generation (failed call)."""
+    if backend == "firestore":
+        try:
+            _refund_generation_firestore(uid)
+        except Exception as error:
+            print(f"[Quotas] Firestore generation refund failed ({error}); reservation stays consumed (fail closed).")
+    elif backend == "memory":
+        with _usage_lock:
+            entry = _usage_for(uid)
+            entry["generation"] = max(0, entry["generation"] - 1)
+
+
+def _reserve_transcription_firestore(uid, audio_minutes, limit):
+    """Atomically reserve audio_minutes. True if reserved, False if the
+    minutes would exceed the limit. Raises on Firestore errors."""
+    ref = _usage_doc_ref(uid)
+
+    def _reserve(transaction, doc_ref, minutes, trans_limit):
+        snapshot = doc_ref.get(transaction=transaction)
+        data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        used_gen = int(data.get("generation") or 0)
+        used_min = float(data.get("transcription_minutes") or 0.0)
+        if used_min + minutes > trans_limit:
+            return False
+        transaction.set(
+            doc_ref,
+            {
+                "generation": used_gen,
+                "transcription_minutes": used_min + minutes,
+            },
+            merge=True,
+        )
+        return True
+
+    return _run_transaction(_reserve, ref, audio_minutes, limit)
+
+
+def _refund_transcription_firestore(uid, audio_minutes):
+    """Decrement today's transcription minutes, clamped at >= 0."""
+    ref = _usage_doc_ref(uid)
+
+    def _refund(transaction, doc_ref, minutes):
+        snapshot = doc_ref.get(transaction=transaction)
+        if not snapshot.exists:
+            return
+        data = snapshot.to_dict() or {}
+        used = float(data.get("transcription_minutes") or 0.0)
+        if used <= 0:
+            return
+        transaction.set(
+            doc_ref, {"transcription_minutes": max(0.0, used - minutes)}, merge=True
+        )
+
+    _run_transaction(_refund, ref, audio_minutes)
+
+
+def _reserve_transcription(uid, audio_minutes, limit):
+    """Reserve audio_minutes; returns "firestore" / "memory" on success,
+    None when it would exceed the limit. Firestore failure falls back
+    to the in-memory counter for this request — never unlimited."""
+    if _firestore_available():
+        try:
+            if _reserve_transcription_firestore(uid, audio_minutes, limit):
+                return "firestore"
+            return None
+        except Exception as error:
+            print(f"[Quotas] Firestore transcription reserve failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        entry = _usage_for(uid)
+        if entry["transcription_minutes"] + audio_minutes > limit:
+            return None
+        entry["transcription_minutes"] += audio_minutes
+        return "memory"
+
+
+def _refund_transcription(uid, backend, audio_minutes):
+    """Undo a reservation made by _reserve_transcription (failed call)."""
+    if backend == "firestore":
+        try:
+            _refund_transcription_firestore(uid, audio_minutes)
+        except Exception as error:
+            print(f"[Quotas] Firestore transcription refund failed ({error}); reservation stays consumed (fail closed).")
+    elif backend == "memory":
+        with _usage_lock:
+            entry = _usage_for(uid)
+            entry["transcription_minutes"] = max(
+                0.0, entry["transcription_minutes"] - audio_minutes
+            )
 
 
 def _quota_exceeded_response(message, retry_after_seconds, plan=None):
@@ -527,10 +760,13 @@ def _response_status(response):
 
 
 def _generation_quota_error(uid):
+    """Read-only quota check (Firestore, else in-memory fallback).
+
+    Kept as a helper; enforce_generation_quota does NOT use it — it
+    reserves atomically instead, so check-then-count cannot race."""
     plan = _get_user_plan(uid)
     limit, _ = _plan_limits(plan)
-    with _usage_lock:
-        used = _usage_for(uid)["generation"]
+    used, _ = _read_daily_usage(uid)
     if used >= limit:
         return _quota_exceeded_response(
             "Daily AI generation limit reached "
@@ -542,23 +778,37 @@ def _generation_quota_error(uid):
 
 
 def enforce_generation_quota(route):
-    """Count one AI generation call per successful (2xx) POST.
+    """Reserve one AI generation call per POST, before any provider call.
 
-    The check runs before any provider call so a user over quota never
-    spends API keys. Failed calls (4xx/5xx) do not consume quota.
+    The reservation happens in a Firestore transaction (in-memory
+    fallback when Firestore is unavailable), so a user over quota never
+    spends API keys and concurrent calls cannot overshoot the limit.
+    If the route then fails (non-2xx, or raises) the reservation is
+    refunded, so failed calls do not consume quota. Only a 2xx keeps it.
     GET requests (e.g. the /api/chat deployment diagnostic) are not counted.
     """
     @wraps(route)
     def wrapper(*args, **kwargs):
         if request.method != "POST":
             return route(*args, **kwargs)
-        error = _generation_quota_error(g.firebase_uid)
-        if error is not None:
-            return error
-        response = route(*args, **kwargs)
+        plan = _get_user_plan(g.firebase_uid)
+        limit, _ = _plan_limits(plan)
+        backend = _reserve_generation(g.firebase_uid, limit)
+        if backend is None:
+            return _quota_exceeded_response(
+                "Daily AI generation limit reached "
+                f"for your {plan} plan ({limit} calls/day). Try again tomorrow. OR Upgrade your Plan",
+                _seconds_until_midnight_utc(),
+                plan=plan,
+            )
+        try:
+            response = route(*args, **kwargs)
+        except Exception:
+            _refund_generation(g.firebase_uid, backend)
+            raise
         if 200 <= _response_status(response) < 300:
-            with _usage_lock:
-                _usage_for(g.firebase_uid)["generation"] += 1
+            return response
+        _refund_generation(g.firebase_uid, backend)
         return response
     return wrapper
 
@@ -642,23 +892,36 @@ def estimate_audio_minutes(file_bytes, extension):
 
 
 def check_transcription_quota(uid, audio_minutes):
-    """Return a 429 response if this audio would exceed the daily quota."""
+    """Reserve audio_minutes before any provider call.
+
+    Returns (error_response_or_None, backend_or_None): backend is
+    "firestore" or "memory" when the minutes were reserved, None when
+    nothing was reserved (over quota). The caller must refund via
+    _refund_transcription(uid, backend, audio_minutes) on every failure
+    path after a reservation; a successful transcription keeps the
+    reservation, so the route must NOT also call
+    record_transcription_usage.
+    """
     plan = _get_user_plan(uid)
     _, limit = _plan_limits(plan)
-    with _usage_lock:
-        used = _usage_for(uid)["transcription_minutes"]
-    if used + audio_minutes > limit:
+    backend = _reserve_transcription(uid, audio_minutes, limit)
+    if backend is None:
+        _, used_minutes = _read_daily_usage(uid)
         return _quota_exceeded_response(
             "Daily transcription limit reached "
             f"for your {plan} plan ({limit} audio minutes/day; "
-            f"{used:.1f} used). Try again tomorrow. OR Upgrade your Plan",
+            f"{used_minutes:.1f} used). Try again tomorrow. OR Upgrade your Plan",
             _seconds_until_midnight_utc(),
             plan=plan,
-        )
-    return None
+        ), None
+    return None, backend
 
 
 def record_transcription_usage(uid, audio_minutes):
+    """Legacy in-memory increment. /api/transcribe no longer calls this:
+    it reserves up front (check_transcription_quota) and keeps the
+    reservation only on success. Kept so any other caller still counts
+    in-memory the way it did before."""
     with _usage_lock:
         _usage_for(uid)["transcription_minutes"] += audio_minutes
 
@@ -2229,6 +2492,11 @@ def transcribe_lecture():
             "error": "Unsupported format. Use MP3, MP4, MPEG, M4A, WAV, WebM, OGG or FLAC."
         }), 400
 
+    # Set before the try so the except handler can refund a reservation
+    # made inside the try (None until check_transcription_quota reserves).
+    transcription_quota_backend = None
+    audio_minutes = 0.0
+
     try:
         file_bytes = uploaded_file.read(MAX_TRANSCRIPTION_UPLOAD_SIZE + 1)
         if not file_bytes:
@@ -2241,11 +2509,16 @@ def transcribe_lecture():
 
         mime_type = resolve_audio_mime(filename, uploaded_file.mimetype)
 
-        # Daily transcription quota (audio minutes). Checked before any
-        # provider call so an over-quota user never spends API keys.
+        # Daily transcription quota (audio minutes). Reserved before any
+        # provider call so an over-quota user never spends API keys; the
+        # reservation is refunded on every failure path below (and in the
+        # outer except), and kept only on a successful transcription.
         audio_minutes = estimate_audio_minutes(file_bytes, extension)
-        quota_error = check_transcription_quota(g.firebase_uid, audio_minutes)
+        quota_error, transcription_quota_backend = check_transcription_quota(
+            g.firebase_uid, audio_minutes
+        )
         if quota_error is not None:
+            transcription_quota_backend = None
             return quota_error
 
         transcript_text = ""
@@ -2301,12 +2574,20 @@ def transcribe_lecture():
 
         if not transcript_text:
             if errors:
+                _refund_transcription(
+                    g.firebase_uid, transcription_quota_backend, audio_minutes
+                )
+                transcription_quota_backend = None
                 return jsonify({
                     "success": False,
                     "error": "Transcription failed on the server. Check the Vercel function logs for details.",
                     "details": " | ".join(errors)[:400]
                 }), 500
 
+            _refund_transcription(
+                g.firebase_uid, transcription_quota_backend, audio_minutes
+            )
+            transcription_quota_backend = None
             return jsonify({
                 "success": False,
                 "error": "No speech could be transcribed from this file."
@@ -2316,6 +2597,10 @@ def transcribe_lecture():
         transcript_text = clean_transcript_text(transcript_text)
 
         if not transcript_text:
+            _refund_transcription(
+                g.firebase_uid, transcription_quota_backend, audio_minutes
+            )
+            transcription_quota_backend = None
             return jsonify({
                 "success": False,
                 "error": "No speech could be transcribed from this file."
@@ -2345,8 +2630,9 @@ def transcribe_lecture():
         elif language == "unknown" and audio_language:
             language = audio_language
 
-        # Only successful transcriptions consume quota.
-        record_transcription_usage(g.firebase_uid, audio_minutes)
+        # Success: keep the reservation made by check_transcription_quota
+        # (only successful transcriptions consume quota).
+        transcription_quota_backend = None
 
         return jsonify({
             "success": True,
@@ -2358,6 +2644,11 @@ def transcribe_lecture():
             "translated": False
         })
     except Exception as error:
+        if transcription_quota_backend is not None:
+            _refund_transcription(
+                g.firebase_uid, transcription_quota_backend, audio_minutes
+            )
+            transcription_quota_backend = None
         print("Transcription error:", error)
         return jsonify({
             "success": False,
@@ -2391,6 +2682,41 @@ def auth_status():
         "plan": _get_user_plan(g.firebase_uid),
         "message": "Login and signup are handled by Firebase on the frontend. "
                    "Send the Firebase ID token as Authorization: Bearer <idToken>."
+    })
+
+
+@app.route("/api/quota", methods=["GET", "OPTIONS"])
+@require_auth
+def quota_status():
+    """Today's quota usage for the signed-in user (UTC day).
+
+    Reads the Firestore day doc when available, else the in-memory
+    fallback counter — the same read the quota checks use. Reading a
+    missing day doc returns zeros and never creates a usage doc.
+    """
+    if request.method == "OPTIONS":
+        return ("", 204)
+
+    uid = g.firebase_uid
+    plan = _get_user_plan(uid)
+    generation_limit, transcription_limit = _plan_limits(plan)
+    used_generation, used_minutes = _read_daily_usage(uid)
+    return jsonify({
+        "success": True,
+        "plan": plan,
+        "generation": {
+            "used": int(used_generation),
+            "limit": int(generation_limit),
+            "remaining": max(0, int(generation_limit) - int(used_generation)),
+        },
+        "transcription_minutes": {
+            "used": float(used_minutes),
+            "limit": float(transcription_limit),
+            "remaining": round(
+                max(0.0, float(transcription_limit) - float(used_minutes)), 2
+            ),
+        },
+        "resets_at": _next_midnight_utc_iso(),
     })
 
 
