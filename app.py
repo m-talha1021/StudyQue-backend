@@ -1219,6 +1219,19 @@ def clean_generated_result(text):
     )
 
 
+    # Markdown table separator rows (|---|---|) carry no data;
+    # the table rows themselves are kept (the frontend renders
+    # them as a real table). Round 119: the separator used to
+    # survive cleaning and show up in saved/shared text.
+
+    text = re.sub(
+        r"^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$",
+        "",
+        text,
+        flags=re.MULTILINE
+    )
+
+
     # Trailing spaces
 
     text = re.sub(
@@ -3176,8 +3189,26 @@ def generate_result_stream():
         }), 500
 
     def event_stream():
+        # Round 119: accumulate the streamed text so the done
+        # event can carry the cleaned full result (the same
+        # clean_generated_result the non-streaming /api/generate
+        # applies). Cleaning per token is impossible — a **
+        # marker can split across tokens — so it happens once,
+        # on "done". A "restart" resets the accumulator,
+        # mirroring the frontend.
+        full_text = ""
+        if first.get("type") == "token" and isinstance(first.get("text"), str):
+            full_text += first["text"]
         yield _sse_event(first)
         for event in events:
+            event_type = event.get("type")
+            if event_type == "token" and isinstance(event.get("text"), str):
+                full_text += event["text"]
+            elif event_type == "restart":
+                full_text = ""
+            elif event_type == "done":
+                event = dict(event)
+                event["result"] = clean_generated_result(full_text)
             yield _sse_event(event)
 
     return Response(
