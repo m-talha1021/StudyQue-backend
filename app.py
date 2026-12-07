@@ -408,7 +408,7 @@ def require_owner(route):
 #                                         generate, flashcards, test-concepts,
 #                                         oral-exam, generate-pdf). Chat has
 #                                         its own limit (see QUOTA_CHAT_PER_DAY)
-#   QUOTA_CHAT_PER_DAY                    20 chat questions/day/user
+#   QUOTA_CHAT_PER_DAY                    10 chat questions/day/user
 #   QUOTA_TRANSCRIPTION_MINUTES_PER_DAY   20 audio minutes/day/user
 #   RATE_LIMIT_REQUESTS_PER_MINUTE        120 requests/minute per client IP
 #                                         (all /api/* except /api/test)
@@ -423,7 +423,7 @@ def require_owner(route):
 # never fail open to unlimited.
 
 QUOTA_GENERATION_PER_DAY = int(os.getenv("QUOTA_GENERATION_PER_DAY", "5"))
-QUOTA_CHAT_PER_DAY = int(os.getenv("QUOTA_CHAT_PER_DAY", "20"))
+QUOTA_CHAT_PER_DAY = int(os.getenv("QUOTA_CHAT_PER_DAY", "10"))
 QUOTA_TRANSCRIPTION_MINUTES_PER_DAY = float(
     os.getenv("QUOTA_TRANSCRIPTION_MINUTES_PER_DAY", "20")
 )
@@ -452,7 +452,7 @@ _PLAN_LIMITS = {
 }
 
 # Chat questions/day per plan. Chat is counted separately from the
-# generation limit: Free gets 20 chat questions/day, Pro 150/day
+# generation limit: Free gets 10 chat questions/day, Pro 150/day
 # (same as Pro generation calls). Env-overridable for Free.
 _CHAT_LIMITS = {
     "free": QUOTA_CHAT_PER_DAY,
