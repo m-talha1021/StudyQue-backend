@@ -321,6 +321,11 @@ def is_heading_line(line, has_following_content, markdown_heading=False):
     if not text or not has_following_content:
         return False
 
+    # MCQ options ("A) ...", "B. ...") are never headings, even when the
+    # model wraps them in **...**.
+    if re.match(r"^[A-Za-z][.)]\s", text):
+        return False
+
     if markdown_heading:
         if text.endswith(_HEADING_END_PUNCT):
             return False
