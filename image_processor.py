@@ -1,3 +1,5 @@
+from io import BytesIO
+
 from google.genai import types
 
 
@@ -12,6 +14,58 @@ ALLOWED_IMAGE_MIMES = {
     "image/heic",
     "image/heif"
 }
+
+
+# OCR is resolution-hungry in the wrong direction: a phone camera
+# photo (4000x3000, several MB) makes both the upload and the vision
+# call slow, while the model reads a textbook page just as well at
+# 1600px. Shrink anything larger than that to a JPEG before it reaches
+# Gemini. Pillow is imported lazily so a missing install can never
+# break image analysis - and any failure at all falls back to the
+# original bytes. HEIC/HEIF are passed through untouched: Pillow
+# cannot decode them without the pillow-heif plugin, but Gemini
+# accepts them natively.
+OCR_MAX_DIMENSION = 1600
+OCR_JPEG_QUALITY = 82
+
+
+def _shrink_for_ocr(image_bytes, mime_type):
+    """(bytes, mime) for Gemini: downscaled JPEG when useful.
+
+    Returns the original bytes + mime unchanged when the image is
+    already small enough, when Pillow is unavailable, when the format
+    is HEIC/HEIF, or when anything at all goes wrong.
+    """
+    if mime_type in ("image/heic", "image/heif"):
+        return image_bytes, mime_type
+    try:
+        from PIL import Image
+    except Exception:
+        return image_bytes, mime_type
+    try:
+        with Image.open(BytesIO(image_bytes)) as image:
+            width, height = image.size
+            if max(width, height) <= OCR_MAX_DIMENSION:
+                return image_bytes, mime_type
+            image.thumbnail(
+                (OCR_MAX_DIMENSION, OCR_MAX_DIMENSION),
+                Image.LANCZOS,
+            )
+            if image.mode in ("RGBA", "LA", "P"):
+                rgba = image.convert("RGBA")
+                background = Image.new("RGB", image.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.split()[3])
+                image = background
+            elif image.mode != "RGB":
+                image = image.convert("RGB")
+            buffer = BytesIO()
+            image.save(buffer, format="JPEG", quality=OCR_JPEG_QUALITY)
+            shrunk = buffer.getvalue()
+            if not shrunk or len(shrunk) >= len(image_bytes):
+                return image_bytes, mime_type
+            return shrunk, "image/jpeg"
+    except Exception:
+        return image_bytes, mime_type
 
 
 # ------------------------------------------------
@@ -51,6 +105,11 @@ def extract_image_text(
     # ------------------------------------------------
     # Image input
     # ------------------------------------------------
+
+    # Shrink oversized photos first: the vision call is far quicker on
+    # a 1600px JPEG than on a multi-MB camera original, and small images
+    # pass through untouched.
+    image_bytes, mime_type = _shrink_for_ocr(image_bytes, mime_type)
 
     image_part = types.Part.from_bytes(
 

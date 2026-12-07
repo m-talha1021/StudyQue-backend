@@ -438,6 +438,11 @@ NEWSLETTER_PER_HOUR_PER_IP = int(os.getenv("NEWSLETTER_PER_HOUR_PER_IP", "5"))
 # cannot reset it; the detector itself still runs locally in the browser.
 AI_DETECTOR_DAILY_LIMIT = 2
 
+# Study plans a Free user may create per day (see _reserve_study_plan).
+# Counted server-side on the same usage day doc, so the device clock
+# cannot reset it. Pro has no study-plan limit.
+STUDY_PLANS_PER_DAY_FREE = 1
+
 # Plan -> (generation calls/day, transcription minutes/day). The free
 # entry tracks the env-var limits above; Pro is fixed at 150/280 (the
 # free limits no longer scale to Pro by a whole-number multiplier).
@@ -547,6 +552,7 @@ def _usage_for(uid):
             "transcription_minutes": 0.0,
             "detector": 0,
             "chat": 0,
+            "study_plans": 0,
             "feedback": {},
         }
         _daily_usage[uid] = entry
@@ -1001,6 +1007,61 @@ def _reserve_detector(uid):
         if entry["detector"] >= AI_DETECTOR_DAILY_LIMIT:
             return None
         entry["detector"] += 1
+        return "memory"
+
+
+def _read_study_plan_usage(uid):
+    """Today's study plans created, Firestore first, memory fallback.
+
+    A missing day doc reads as 0 and is never created.
+    """
+    if _firestore_available():
+        try:
+            snapshot = _usage_doc_ref(uid).get()
+            if snapshot is None or not snapshot.exists:
+                return 0
+            return int((snapshot.to_dict() or {}).get("study_plans") or 0)
+        except Exception as error:
+            print(f"[Quotas] Firestore study-plan read failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        return _usage_for(uid)["study_plans"]
+
+
+def _reserve_study_plan_firestore(uid, limit):
+    """Atomically reserve one study-plan creation. True if reserved,
+    False if already at the limit. Raises on Firestore errors."""
+    ref = _usage_doc_ref(uid)
+
+    def _reserve(transaction, doc_ref, plan_limit):
+        snapshot = doc_ref.get(transaction=transaction)
+        data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        used = int(data.get("study_plans") or 0)
+        if used >= plan_limit:
+            return False
+        transaction.set(doc_ref, {"study_plans": used + 1}, merge=True)
+        return True
+
+    return _run_transaction(_reserve, ref, limit)
+
+
+def _reserve_study_plan(uid):
+    """Reserve one study-plan creation; returns "firestore" / "memory"
+    on success, None when at the Free limit. A Firestore failure falls
+    back to the in-memory counter for this request - never unlimited.
+    There is no refund: the frontend creates the plan document
+    immediately after a 200, so the reservation IS the consumption."""
+    if _firestore_available():
+        try:
+            if _reserve_study_plan_firestore(uid, STUDY_PLANS_PER_DAY_FREE):
+                return "firestore"
+            return None
+        except Exception as error:
+            print(f"[Quotas] Firestore study-plan reserve failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        entry = _usage_for(uid)
+        if entry["study_plans"] >= STUDY_PLANS_PER_DAY_FREE:
+            return None
+        entry["study_plans"] += 1
         return "memory"
 
 
@@ -2899,6 +2960,8 @@ def quota_status():
     used_detector = _read_detector_usage(uid)
     chat_limit = _chat_limit(plan)
     used_chat = _read_chat_usage(uid)
+    used_plans = _read_study_plan_usage(uid)
+    plan_limit = STUDY_PLANS_PER_DAY_FREE if plan == "free" else None
     return jsonify({
         "success": True,
         "plan": plan,
@@ -2924,6 +2987,15 @@ def quota_status():
             "limit": int(chat_limit),
             "remaining": max(0, int(chat_limit) - int(used_chat)),
         },
+        "study_plans": {
+            "used": int(used_plans),
+            "limit": plan_limit,
+            "remaining": (
+                max(0, int(plan_limit) - int(used_plans))
+                if plan_limit is not None
+                else None
+            ),
+        },
         "resets_at": _next_midnight_utc_iso(),
     })
 
@@ -2948,6 +3020,31 @@ def detector_check():
             _seconds_until_midnight_utc(),
         )
     remaining = AI_DETECTOR_DAILY_LIMIT - _read_detector_usage(uid)
+    return jsonify({"success": True, "remaining": max(0, int(remaining))})
+
+
+@app.route("/api/plan-check", methods=["POST"])
+@require_auth
+def plan_check():
+    """Reserve one study-plan creation for today.
+
+    Free plan: 1 study plan per day, counted here on the server clock
+    (UTC day in Firestore), so changing the device clock cannot reset
+    it. Pro has no study-plan limit. The plan itself is still created
+    by the frontend directly in Firestore; the reservation is the
+    consumption, so there is no refund path. Signed-out users cannot
+    call this (no uid) and cannot create plans at all.
+    """
+    uid = g.firebase_uid
+    if _get_user_plan(uid) == "pro":
+        return jsonify({"success": True, "remaining": None})
+    if _reserve_study_plan(uid) is None:
+        return _quota_exceeded_response(
+            "Daily study plan limit reached "
+            f"({STUDY_PLANS_PER_DAY_FREE} plan/day). Try again tomorrow. Upgrade your Plan",
+            _seconds_until_midnight_utc(),
+        )
+    remaining = STUDY_PLANS_PER_DAY_FREE - _read_study_plan_usage(uid)
     return jsonify({"success": True, "remaining": max(0, int(remaining))})
 
 
