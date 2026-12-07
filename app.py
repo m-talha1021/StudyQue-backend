@@ -406,7 +406,9 @@ def require_owner(route):
 # Limits (overridable by env var) — these are the FREE plan limits:
 #   QUOTA_GENERATION_PER_DAY              5 AI calls/day/user (material,
 #                                         generate, flashcards, test-concepts,
-#                                         chat, oral-exam, generate-pdf)
+#                                         oral-exam, generate-pdf). Chat has
+#                                         its own limit (see QUOTA_CHAT_PER_DAY)
+#   QUOTA_CHAT_PER_DAY                    20 chat questions/day/user
 #   QUOTA_TRANSCRIPTION_MINUTES_PER_DAY   20 audio minutes/day/user
 #   RATE_LIMIT_REQUESTS_PER_MINUTE        120 requests/minute per client IP
 #                                         (all /api/* except /api/test)
@@ -421,6 +423,7 @@ def require_owner(route):
 # never fail open to unlimited.
 
 QUOTA_GENERATION_PER_DAY = int(os.getenv("QUOTA_GENERATION_PER_DAY", "5"))
+QUOTA_CHAT_PER_DAY = int(os.getenv("QUOTA_CHAT_PER_DAY", "20"))
 QUOTA_TRANSCRIPTION_MINUTES_PER_DAY = float(
     os.getenv("QUOTA_TRANSCRIPTION_MINUTES_PER_DAY", "20")
 )
@@ -442,6 +445,19 @@ _PLAN_LIMITS = {
     "free": (QUOTA_GENERATION_PER_DAY, QUOTA_TRANSCRIPTION_MINUTES_PER_DAY),
     "pro": (150, 280),
 }
+
+# Chat questions/day per plan. Chat is counted separately from the
+# generation limit: Free gets 20 chat questions/day, Pro 150/day
+# (same as Pro generation calls). Env-overridable for Free.
+_CHAT_LIMITS = {
+    "free": QUOTA_CHAT_PER_DAY,
+    "pro": 150,
+}
+
+
+def _chat_limit(plan):
+    """Chat questions/day for a plan."""
+    return _CHAT_LIMITS.get(plan, _CHAT_LIMITS["free"])
 
 # Short-lived cache for plan lookups so one Firestore read does not happen
 # on every AI call. uid -> (plan, monotonic timestamp). A plan change
@@ -530,6 +546,7 @@ def _usage_for(uid):
             "generation": 0,
             "transcription_minutes": 0.0,
             "detector": 0,
+            "chat": 0,
             "feedback": {},
         }
         _daily_usage[uid] = entry
@@ -819,6 +836,41 @@ def enforce_generation_quota(route):
     return wrapper
 
 
+def enforce_chat_quota(route):
+    """Reserve one chat question per POST, before any provider call.
+
+    Same shape as enforce_generation_quota but on the separate chat
+    counter (Free 20/day, Pro 150/day): chat never consumes a
+    generation call and the 5/day generation limit never blocks chat.
+    A failed call refunds the reservation, so failed questions do
+    not consume quota. GET requests (the /api/chat diagnostic) are
+    not counted."""
+    @wraps(route)
+    def wrapper(*args, **kwargs):
+        if request.method != "POST":
+            return route(*args, **kwargs)
+        plan = _get_user_plan(g.firebase_uid)
+        limit = _chat_limit(plan)
+        backend = _reserve_chat(g.firebase_uid, limit)
+        if backend is None:
+            return _quota_exceeded_response(
+                "Daily chat limit reached "
+                f"for your {plan} plan ({limit} questions/day). Try again tomorrow. Upgrade your Plan",
+                _seconds_until_midnight_utc(),
+                plan=plan,
+            )
+        try:
+            response = route(*args, **kwargs)
+        except Exception:
+            _refund_chat(g.firebase_uid, backend)
+            raise
+        if 200 <= _response_status(response) < 300:
+            return response
+        _refund_chat(g.firebase_uid, backend)
+        return response
+    return wrapper
+
+
 def enforce_feedback_limit(route):
     """Light per-user limit for /api/feedback: FEEDBACK_PER_HOUR per hour."""
     @wraps(route)
@@ -950,6 +1002,88 @@ def _reserve_detector(uid):
             return None
         entry["detector"] += 1
         return "memory"
+
+
+def _read_chat_usage(uid):
+    """Today's chat questions used, Firestore first, memory fallback.
+
+    A missing day doc reads as 0 and is never created."""
+    if _firestore_available():
+        try:
+            snapshot = _usage_doc_ref(uid).get()
+            if snapshot is None or not snapshot.exists:
+                return 0
+            return int((snapshot.to_dict() or {}).get("chat") or 0)
+        except Exception as error:
+            print(f"[Quotas] Firestore chat read failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        return _usage_for(uid)["chat"]
+
+
+def _reserve_chat_firestore(uid, limit):
+    """Atomically reserve one chat question. True if reserved, False
+    if already at the limit. Raises on Firestore errors."""
+    ref = _usage_doc_ref(uid)
+
+    def _reserve(transaction, doc_ref, chat_limit):
+        snapshot = doc_ref.get(transaction=transaction)
+        data = (snapshot.to_dict() or {}) if snapshot.exists else {}
+        used = int(data.get("chat") or 0)
+        if used >= chat_limit:
+            return False
+        transaction.set(doc_ref, {"chat": used + 1}, merge=True)
+        return True
+
+    return _run_transaction(_reserve, ref, limit)
+
+
+def _refund_chat_firestore(uid):
+    """Decrement today's chat count by one, clamped at >= 0."""
+    ref = _usage_doc_ref(uid)
+
+    def _refund(transaction, doc_ref):
+        snapshot = doc_ref.get(transaction=transaction)
+        if not snapshot.exists:
+            return
+        data = snapshot.to_dict() or {}
+        used = int(data.get("chat") or 0)
+        if used <= 0:
+            return
+        transaction.set(doc_ref, {"chat": used - 1}, merge=True)
+
+    _run_transaction(_refund, ref)
+
+
+def _reserve_chat(uid, limit):
+    """Reserve one chat question; returns "firestore" / "memory" on
+    success, None when at the limit. A Firestore failure falls back to
+    the in-memory counter for this request - never unlimited."""
+    if _firestore_available():
+        try:
+            if _reserve_chat_firestore(uid, limit):
+                return "firestore"
+            return None
+        except Exception as error:
+            print(f"[Quotas] Firestore chat reserve failed ({error}); falling back to in-memory quota.")
+    with _usage_lock:
+        entry = _usage_for(uid)
+        if entry["chat"] >= limit:
+            return None
+        entry["chat"] += 1
+        return "memory"
+
+
+def _refund_chat(uid, backend):
+    """Undo a reservation made by _reserve_chat (failed call)."""
+    if backend == "firestore":
+        try:
+            _refund_chat_firestore(uid)
+        except Exception as error:
+            print(f"[Quotas] Firestore chat refund failed ({error}); reservation stays consumed (fail closed).")
+    elif backend == "memory":
+        with _usage_lock:
+            entry = _usage_for(uid)
+            entry["chat"] = max(0, entry["chat"] - 1)
 
 
 def check_transcription_quota(uid, audio_minutes):
@@ -2763,6 +2897,8 @@ def quota_status():
     generation_limit, transcription_limit = _plan_limits(plan)
     used_generation, used_minutes = _read_daily_usage(uid)
     used_detector = _read_detector_usage(uid)
+    chat_limit = _chat_limit(plan)
+    used_chat = _read_chat_usage(uid)
     return jsonify({
         "success": True,
         "plan": plan,
@@ -2782,6 +2918,11 @@ def quota_status():
             "used": int(used_detector),
             "limit": int(AI_DETECTOR_DAILY_LIMIT),
             "remaining": max(0, int(AI_DETECTOR_DAILY_LIMIT) - int(used_detector)),
+        },
+        "chat": {
+            "used": int(used_chat),
+            "limit": int(chat_limit),
+            "remaining": max(0, int(chat_limit) - int(used_chat)),
         },
         "resets_at": _next_midnight_utc_iso(),
     })
@@ -4475,7 +4616,7 @@ Return ONLY the requested JSON array.
     strict_slashes=False
 )
 @require_auth
-@enforce_generation_quota
+@enforce_chat_quota
 def chat_with_material():
 
     # GET is intentionally supported as a deployment diagnostic.
