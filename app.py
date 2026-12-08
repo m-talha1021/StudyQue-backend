@@ -1409,6 +1409,118 @@ _WAF_VIOLATION_LIMIT = 20
 _WAF_VIOLATION_WINDOW_SECONDS = 600
 _WAF_BAN_SECONDS = 600
 _WAF_MAX_TRACKED_IPS = 10000
+
+
+# Firestore-backed WAF state (cross-instance bans). On Vercel serverless
+# each function instance has its own memory, so the in-memory violation
+# counts and bans above only protect one instance: an attacker can spread
+# bad requests across instances and never reach the ban threshold on any
+# single one. The security_waf/{ip} documents below share the state:
+#   violations    int   violations counted inside the current window
+#   window_start  float epoch seconds the current window started
+#   banned_until  float epoch seconds the ban ends (0/absent = not banned)
+# Wall-clock time (time.time()) is used for the stored values because
+# instances cannot share time.monotonic(). Every helper swallows
+# Firestore errors and returns a safe value, so a down Firestore store
+# never fails a legitimate request; the in-memory path keeps working.
+_WAF_FS_COLLECTION = "security_waf"
+_WAF_FS_BAN_CACHE_TTL_SECONDS = 60
+# ip -> (banned_until epoch seconds, monotonic time of the lookup).
+# Bounds Firestore ban reads to at most one per IP per TTL per instance.
+_WAF_FS_BAN_CACHE = {}
+
+
+def _waf_fs_doc_ref(ip):
+    return _FIRESTORE_CLIENT.collection(_WAF_FS_COLLECTION).document(ip)
+
+
+def _waf_fs_ban_until(ip):
+    """Banned-until epoch seconds for ip from Firestore, cached ~60s.
+
+    Returns 0 when Firestore is unavailable, the doc is missing, or the
+    stored ban already expired. Never raises."""
+    if not _firestore_available():
+        return 0
+    now_mono = time.monotonic()
+    cached = _WAF_FS_BAN_CACHE.get(ip)
+    if cached is not None and now_mono - cached[1] < _WAF_FS_BAN_CACHE_TTL_SECONDS:
+        return cached[0]
+    banned_until = 0
+    try:
+        snapshot = _waf_fs_doc_ref(ip).get()
+        if snapshot is not None and snapshot.exists:
+            data = snapshot.to_dict() or {}
+            banned_until = float(data.get("banned_until") or 0)
+    except Exception as error:
+        print(f"[WAF] Firestore ban lookup failed ({error}); using in-memory state.")
+        banned_until = 0
+    if banned_until <= time.time():
+        banned_until = 0
+    if len(_WAF_FS_BAN_CACHE) > _WAF_MAX_TRACKED_IPS:
+        _WAF_FS_BAN_CACHE.pop(next(iter(_WAF_FS_BAN_CACHE)))
+    _WAF_FS_BAN_CACHE[ip] = (banned_until, now_mono)
+    return banned_until
+
+
+def _waf_fs_set_ban(ip, banned_until):
+    """Write banned_until (epoch seconds) for ip; refresh the ban cache.
+
+    Best effort only: any Firestore error is logged and swallowed."""
+    if not _firestore_available():
+        return
+    try:
+        _waf_fs_doc_ref(ip).set({"banned_until": banned_until}, merge=True)
+        _WAF_FS_BAN_CACHE[ip] = (banned_until, time.monotonic())
+    except Exception as error:
+        print(f"[WAF] Firestore ban write failed ({error}); ban stays in-memory only.")
+
+
+def _waf_fs_record_violation(ip, now_wall):
+    """Count one violation for ip in Firestore; ban when the limit is hit.
+
+    Returns the banned-until epoch seconds when the cross-instance count
+    reaches _WAF_VIOLATION_LIMIT inside _WAF_VIOLATION_WINDOW_SECONDS,
+    else 0. The count resets when a ban is written or the window expires.
+    Best effort only: any Firestore error is logged and 0 is returned."""
+    if not _firestore_available():
+        return 0
+    try:
+        ref = _waf_fs_doc_ref(ip)
+        snapshot = ref.get()
+        data = snapshot.to_dict() if snapshot is not None and snapshot.exists else {}
+        data = data or {}
+        banned_until = float(data.get("banned_until") or 0)
+        if banned_until > now_wall:
+            return banned_until
+        window_start = float(data.get("window_start") or 0)
+        violations = int(data.get("violations") or 0)
+        if not window_start or now_wall - window_start > _WAF_VIOLATION_WINDOW_SECONDS:
+            violations = 1
+            window_start = now_wall
+        else:
+            violations += 1
+        if violations >= _WAF_VIOLATION_LIMIT:
+            banned_until = now_wall + _WAF_BAN_SECONDS
+            ref.set(
+                {"violations": 0, "window_start": now_wall, "banned_until": banned_until},
+                merge=True,
+            )
+            _WAF_FS_BAN_CACHE[ip] = (banned_until, time.monotonic())
+            return banned_until
+        ref.set(
+            {
+                "violations": violations,
+                "window_start": window_start,
+                "banned_until": 0,
+            },
+            merge=True,
+        )
+        return 0
+    except Exception as error:
+        print(f"[WAF] Firestore violation write failed ({error}); using in-memory count.")
+        return 0
+
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 
 
@@ -1454,6 +1566,27 @@ def enforce_waf():
         if banned_until:
             _WAF_BANNED_UNTIL.pop(ip, None)
 
+    # Cross-instance ban: an IP banned on another Vercel instance is
+    # blocked here too. The Firestore lookup is cached ~60s per IP, so
+    # legitimate traffic costs at most one Firestore read per IP per
+    # minute per instance; the in-memory check above stays the fast path.
+    fs_banned_until = _waf_fs_ban_until(ip)
+    now_wall = time.time()
+    if fs_banned_until > now_wall:
+        retry_after = max(1, int(fs_banned_until - now_wall))
+        with _usage_lock:
+            _WAF_BANNED_UNTIL[ip] = now + retry_after
+        response = jsonify({
+            "success": False,
+            "error": "Too many blocked requests. Try again later.",
+            "code": "WAF_TEMPORARY_BAN",
+            "request_id": g.request_id,
+        })
+        response.status_code = 403
+        response.headers["Retry-After"] = str(retry_after)
+        response.headers["X-StudyQue-WAF"] = "blocked"
+        return response
+
     decision = waf_inspect_request(
         method=request.method,
         path=request.path,
@@ -1485,9 +1618,21 @@ def enforce_waf():
             while violations and violations[0] <= now - _WAF_VIOLATION_WINDOW_SECONDS:
                 violations.popleft()
             violations.append(now)
-            if len(violations) >= _WAF_VIOLATION_LIMIT:
+            mem_ban = len(violations) >= _WAF_VIOLATION_LIMIT
+        # Firestore mirror, outside the lock: a slow store must never
+        # block other requests on this instance (same convention as the
+        # quota reserve, which runs its Firestore transaction outside
+        # _usage_lock). Returns the banned-until epoch when the
+        # cross-instance count reaches the limit, else 0.
+        fs_banned_until = _waf_fs_record_violation(ip, time.time())
+        if mem_ban or fs_banned_until:
+            with _usage_lock:
                 _WAF_BANNED_UNTIL[ip] = now + _WAF_BAN_SECONDS
                 violations.clear()
+            if not fs_banned_until:
+                # This instance's own count tripped the ban; make sure
+                # the other instances learn about it too.
+                _waf_fs_set_ban(ip, time.time() + _WAF_BAN_SECONDS)
     return _waf_response(decision, g.request_id)
 
 
@@ -5556,6 +5701,17 @@ Return ONLY JSON: {{"correct":true,"feedback":"Very short feedback starting with
 # Configure RESEND_API_KEY, FEEDBACK_TO_EMAIL, RESEND_FROM_EMAIL in Vercel.
 # ============================================================
 
+# High-confidence XSS markers for the feedback form (a comment field, not
+# study material). Matched case-insensitively against the message and name.
+_FEEDBACK_XSS_RE = re.compile(
+    r"<\s*(script|iframe|svg|img|object|embed|form|input|link|meta|base|body|video|audio|source|details)\b"
+    r"|javascript\s*:"
+    r"|on\w+\s*="
+    r"|document\.cookie"
+    r"|eval\s*\(",
+    re.IGNORECASE,
+)
+
 @app.route("/api/feedback", methods=["POST", "OPTIONS"])
 @require_auth
 @enforce_feedback_limit
@@ -5572,6 +5728,13 @@ def submit_feedback():
         feedback_type = "General feedback"
     if len(message) > 3000:
         return jsonify({"success": False, "error": "Feedback must be 3000 characters or fewer."}), 400
+
+    # Reject obvious code-injection payloads in feedback. This is a comment
+    # field, not study material, so script/HTML markers are never legitimate
+    # here. The email is plain text (safe already); this stops a payload at
+    # the door instead of letting it reach the inbox.
+    if _FEEDBACK_XSS_RE.search(message) or _FEEDBACK_XSS_RE.search(sender_name):
+        return jsonify({"success": False, "error": "Feedback contains content that cannot be sent."}), 400
 
     api_key = (os.getenv("RESEND_API_KEY") or "").strip()
     destination = (os.getenv("FEEDBACK_TO_EMAIL") or "").strip()
