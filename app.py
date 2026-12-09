@@ -401,9 +401,12 @@ def require_owner(route):
 # is only a fallback now — it still resets on cold start / redeploy
 # and is per-instance, so it is weaker than Firestore, but it keeps
 # enforcement alive during a Firestore outage.
-# Feedback (per-hour, per-user) and the per-IP newsletter / rate
-# limits deliberately stay in-memory; they are not quota and do not
-# need durability.
+# Feedback (per-hour, per-user) and the per-IP newsletter limit
+# deliberately stay in-memory; they are not quota and do not need
+# durability. The global per-IP rate limit is different: its counter
+# lives in Firestore (security_ratelimit/{ip}) so it counts across
+# Vercel instances, with the in-memory deque as the fast path and a
+# short sync cache (see enforce_global_rate_limit).
 #
 # Limits (overridable by env var) — these are the FREE plan limits:
 #   QUOTA_GENERATION_PER_DAY              5 AI calls/day/user (material,
@@ -430,6 +433,10 @@ QUOTA_TRANSCRIPTIONS_PER_DAY = int(os.getenv("QUOTA_TRANSCRIPTIONS_PER_DAY", "1"
 RATE_LIMIT_REQUESTS_PER_MINUTE = int(
     os.getenv("RATE_LIMIT_REQUESTS_PER_MINUTE", "120")
 )
+# How often (seconds) one instance refreshes its shared rate-limit
+# count for an IP from Firestore (see _rl_fs_sync). Lower = faster
+# cross-instance blocking, more Firestore reads/writes.
+RATE_LIMIT_FS_SYNC_SECONDS = int(os.getenv("RATE_LIMIT_FS_SYNC_SECONDS", "30"))
 FEEDBACK_PER_HOUR = int(os.getenv("FEEDBACK_PER_HOUR", "10"))
 NEWSLETTER_PER_HOUR_PER_IP = int(os.getenv("NEWSLETTER_PER_HOUR_PER_IP", "5"))
 
@@ -1521,6 +1528,156 @@ def _waf_fs_record_violation(ip, now_wall):
         return 0
 
 
+# ============================================================
+# SECURITY ALERTS -- email the owner when abuse crosses a threshold
+# ============================================================
+# Triggers (see _security_alert): a WAF ban (20 high-confidence
+# violations in 10 minutes from one IP), or an IP tripping the shared
+# rate limit (cross-instance count). A purely local 429 burst does NOT
+# alert -- that is routine. Hard cooldown: at most ONE alert email per
+# hour, enforced in Firestore (security_events/alert_state) so it
+# survives instances, with an in-memory fallback when Firestore is
+# down (per-instance then). Rate-limit alerts are additionally capped
+# at one per IP per hour. A durable event doc is written to
+# security_events for every alert, so there is a record even if the
+# email fails. Everything is best effort and wrapped in try/except:
+# alerts never break request handling and never raise.
+# The email carries only the IP, what triggered it, counts, and the
+# time (PKT + UTC). Never request bodies, headers, or secrets.
+_ALERT_COOLDOWN_SECONDS = 3600
+_ALERT_EVENTS_COLLECTION = "security_events"
+_ALERT_STATE_DOC_ID = "alert_state"
+# In-memory mirror of the cooldown (fast path + Firestore-down fallback).
+# {"last_alert_at": float epoch, "rate_limit_alerted": {ip: float epoch}}
+_ALERT_STATE_MEM = {"last_alert_at": 0, "rate_limit_alerted": {}}
+
+
+def _security_alert(kind, ip, detail):
+    """Record an abuse event and (at most once an hour) email the owner.
+
+    kind is "waf_ban" or "rate_limit"; detail is a small JSON-safe dict
+    of counts. Never raises. When the cooldown suppresses an alert,
+    nothing is written or sent."""
+    try:
+        now_wall = time.time()
+        # 1. In-memory fast path: zero Firestore calls when suppressed.
+        with _usage_lock:
+            if now_wall - float(_ALERT_STATE_MEM.get("last_alert_at") or 0) < _ALERT_COOLDOWN_SECONDS:
+                return
+            if kind == "rate_limit":
+                last_ip = float((_ALERT_STATE_MEM.get("rate_limit_alerted") or {}).get(ip) or 0)
+                if now_wall - last_ip < _ALERT_COOLDOWN_SECONDS:
+                    return
+        # 2. Durable cooldown check (cross-instance).
+        state_data = {}
+        if _firestore_available():
+            try:
+                state_ref = _FIRESTORE_CLIENT.collection(_ALERT_EVENTS_COLLECTION).document(_ALERT_STATE_DOC_ID)
+                snapshot = state_ref.get()
+                state_data = snapshot.to_dict() if snapshot is not None and snapshot.exists else {}
+                state_data = state_data or {}
+                if now_wall - float(state_data.get("last_alert_at") or 0) < _ALERT_COOLDOWN_SECONDS:
+                    with _usage_lock:
+                        _ALERT_STATE_MEM["last_alert_at"] = float(state_data.get("last_alert_at") or 0)
+                    return
+                if kind == "rate_limit":
+                    last_ip = float((state_data.get("rate_limit_alerted") or {}).get(ip) or 0)
+                    if now_wall - last_ip < _ALERT_COOLDOWN_SECONDS:
+                        with _usage_lock:
+                            _ALERT_STATE_MEM.setdefault("rate_limit_alerted", {})[ip] = last_ip
+                        return
+            except Exception as error:
+                print(f"[SecurityAlert] cooldown read failed ({error}); using in-memory state.")
+                state_data = {}
+        # 3. Durable event + claim the hour (best effort).
+        if _firestore_available():
+            try:
+                events = _FIRESTORE_CLIENT.collection(_ALERT_EVENTS_COLLECTION)
+                events.document().set({
+                    "type": kind,
+                    "ip": ip,
+                    "detail": dict(detail or {}),
+                    "created_at": now_wall,
+                    "created_at_iso": datetime.now(timezone.utc).isoformat(),
+                })
+                state = {"last_alert_at": now_wall}
+                if kind == "rate_limit":
+                    rl_map = dict(state_data.get("rate_limit_alerted") or {})
+                    rl_map[ip] = now_wall
+                    state["rate_limit_alerted"] = rl_map
+                events.document(_ALERT_STATE_DOC_ID).set(state, merge=True)
+            except Exception as error:
+                print(f"[SecurityAlert] event write failed ({error}); email still attempted.")
+        # 4. Mirror into memory (also the Firestore-down fallback) and send.
+        with _usage_lock:
+            _ALERT_STATE_MEM["last_alert_at"] = now_wall
+            if kind == "rate_limit":
+                rl_mem = _ALERT_STATE_MEM.setdefault("rate_limit_alerted", {})
+                rl_mem[ip] = now_wall
+                if len(rl_mem) > _MAX_TRACKED_IPS:
+                    rl_mem.pop(next(iter(rl_mem)))
+        _send_security_alert_email(kind, ip, detail, now_wall)
+    except Exception as error:
+        print(f"[SecurityAlert] alert failed ({error}); continuing.")
+
+
+def _send_security_alert_email(kind, ip, detail, now_wall):
+    """One alert email via Resend. Best effort; never raises."""
+    try:
+        api_key = (os.getenv("RESEND_API_KEY") or "").strip()
+        destination = (os.getenv("FEEDBACK_TO_EMAIL") or "").strip()
+        sender = (os.getenv("RESEND_FROM_EMAIL") or "StudyQue <onboarding@resend.dev>").strip()
+        if not api_key or not destination or not sender:
+            print("[SecurityAlert] email not configured; skipping alert email.")
+            return
+        now_utc = datetime.fromtimestamp(now_wall, tz=timezone.utc)
+        now_pkt = now_utc + timedelta(hours=5)
+        detail = detail or {}
+        if kind == "waf_ban":
+            title = "WAF ban"
+            what = (
+                f"IP {ip} was temporarily banned for {int(detail.get('ban_seconds') or 0)} seconds after "
+                f"{detail.get('violations', '?')} high-confidence WAF violations in 10 minutes "
+                f"(cross-instance ban: {bool(detail.get('cross_instance'))})."
+            )
+        else:
+            title = "Shared rate limit"
+            what = (
+                f"IP {ip} tripped the shared rate limit: "
+                f"{detail.get('local', '?')} requests on this instance plus "
+                f"{detail.get('shared_other', '?')} on other instances in the last minute "
+                f"(limit {detail.get('limit', '?')}/minute)."
+            )
+        text = (
+            "StudyQue security alert.\n\n"
+            f"{what}\n\n"
+            f"IP: {ip}\n"
+            f"Time: {now_pkt.strftime('%Y-%m-%d %H:%M')} PKT ({now_utc.strftime('%Y-%m-%d %H:%M')} UTC)\n\n"
+            "The IP is already blocked automatically; no action is needed "
+            "unless this repeats. At most one such email is sent per hour."
+        )
+        payload = {
+            "from": sender,
+            "to": [destination],
+            "subject": f"StudyQue security alert: {title} from {ip}",
+            "text": text,
+        }
+        req = urllib.request.Request(
+            "https://api.resend.com/emails",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "StudyQue",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as response:
+            response.read()
+    except Exception as error:
+        print(f"[SecurityAlert] alert email failed ({error}).")
+
+
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,128}$")
 
 
@@ -1627,12 +1784,19 @@ def enforce_waf():
         fs_banned_until = _waf_fs_record_violation(ip, time.time())
         if mem_ban or fs_banned_until:
             with _usage_lock:
+                violation_count = len(violations)
                 _WAF_BANNED_UNTIL[ip] = now + _WAF_BAN_SECONDS
                 violations.clear()
             if not fs_banned_until:
                 # This instance's own count tripped the ban; make sure
                 # the other instances learn about it too.
                 _waf_fs_set_ban(ip, time.time() + _WAF_BAN_SECONDS)
+            # Abuse alert (best effort, never raises): one email/hour max.
+            _security_alert("waf_ban", ip, {
+                "violations": violation_count,
+                "cross_instance": bool(fs_banned_until),
+                "ban_seconds": _WAF_BAN_SECONDS,
+            })
     return _waf_response(decision, g.request_id)
 
 
@@ -1643,12 +1807,118 @@ def handle_cors_preflight():
         return ("", 204)
 
 
+# Firestore-backed shared rate-limit counter (cross-instance).
+# The in-memory deque in enforce_global_rate_limit is exact but
+# per-instance; on Vercel an attacker gets 120/min on EVERY instance.
+# The security_ratelimit/{ip} documents below share the count:
+#   count         int   requests counted inside the current window
+#   window_start  float epoch seconds the current window started
+# Wall-clock time (time.time()) is used for the stored values because
+# instances cannot share time.monotonic(). Design:
+#   * Admission is local-first: the deque decides, then the cached
+#     shared count from OTHER instances is added (cached count minus
+#     what this instance already flushed into it). A request is
+#     blocked when local + shared-other >= the limit.
+#   * Firestore is touched at most once per RATE_LIMIT_FS_SYNC_SECONDS
+#     per IP per instance, and only for IPs already making
+#     _RL_FS_SYNC_MIN_LOCAL requests/minute locally, so quiet users
+#     cost zero Firestore calls. A flush also happens early once 10
+#     requests are pending, so other instances learn within seconds.
+#   * Every helper swallows Firestore errors and returns a safe value,
+#     so a down store never fails a legitimate request and never fails
+#     open to unlimited: the in-memory limiter keeps enforcing.
+# Residual gap (approximate, not exact): counts are batched (up to 10
+# requests or ~30s per IP), concurrent flushes can under-count by one
+# batch, and an attacker spread so thinly that no instance sees
+# 10 requests/minute locally never triggers a sync (at that spread
+# the total stays near the limit anyway: 10/min x N instances). The
+# local deque still caps every single instance at 120/min.
+_RL_FS_COLLECTION = "security_ratelimit"
+_RL_FS_SYNC_MIN_LOCAL = 10
+# ip -> {"count": int, "window_start": float, "checked_mono": float,
+#        "flushed": int} -- last known shared doc, plus how much of its
+# count this instance contributed in the current shared window.
+_RL_FS_SHARED = {}
+# ip -> requests counted locally since the last Firestore flush.
+_RL_FS_PENDING = {}
+
+
+def _rl_fs_doc_ref(ip):
+    return _FIRESTORE_CLIENT.collection(_RL_FS_COLLECTION).document(ip)
+
+
+def _rl_fs_shared_other(ip, now_wall):
+    """Other instances' request count for ip in the current shared window.
+
+    The cached shared count minus what this instance already flushed
+    into it. Returns 0 when nothing is cached or the shared window
+    already expired. Never raises."""
+    try:
+        entry = _RL_FS_SHARED.get(ip)
+        if not entry:
+            return 0
+        if now_wall - float(entry.get("window_start") or 0) > 60.0:
+            return 0
+        return max(0, int(entry.get("count") or 0) - int(entry.get("flushed") or 0))
+    except Exception:
+        return 0
+
+
+def _rl_fs_sync(ip, now_wall, now_mono):
+    """Flush this instance's pending count for ip to Firestore and refresh
+    the cached shared count. Best effort only: any Firestore error is
+    logged, the pending count is kept for the next sync, and the caller
+    keeps enforcing from local memory. Never raises."""
+    if not _firestore_available():
+        return
+    try:
+        pending = int(_RL_FS_PENDING.get(ip) or 0)
+        entry = _RL_FS_SHARED.get(ip)
+        ref = _rl_fs_doc_ref(ip)
+        snapshot = ref.get()
+        data = snapshot.to_dict() if snapshot is not None and snapshot.exists else {}
+        data = data or {}
+        doc_count = int(data.get("count") or 0)
+        doc_window = float(data.get("window_start") or 0)
+        if not doc_window or now_wall - doc_window > 60.0:
+            # New window: only this instance's pending counts.
+            new_count = pending
+            new_window = now_wall
+            flushed = pending
+        else:
+            new_count = doc_count + pending
+            new_window = doc_window
+            if entry is not None and entry.get("window_start") == doc_window:
+                flushed = int(entry.get("flushed") or 0) + pending
+            else:
+                # Another instance reset the window since our last sync;
+                # our earlier contributions were wiped with it.
+                flushed = pending
+        ref.set({"count": new_count, "window_start": new_window}, merge=True)
+        _RL_FS_SHARED[ip] = {
+            "count": new_count,
+            "window_start": new_window,
+            "checked_mono": now_mono,
+            "flushed": flushed,
+        }
+        _RL_FS_PENDING[ip] = 0
+        if len(_RL_FS_SHARED) > _MAX_TRACKED_IPS:
+            _RL_FS_SHARED.pop(next(iter(_RL_FS_SHARED)))
+        if len(_RL_FS_PENDING) > _MAX_TRACKED_IPS:
+            _RL_FS_PENDING.pop(next(iter(_RL_FS_PENDING)))
+    except Exception as error:
+        print(f"[RateLimit] Firestore sync failed ({error}); using in-memory count.")
+
+
 @app.before_request
 def enforce_global_rate_limit():
     """Global per-IP rate limit: RATE_LIMIT_REQUESTS_PER_MINUTE per 60s.
 
     Applies to all /api/* except /api/test (health check) and skips OPTIONS.
-    In-memory and per-instance on Vercel — see the quotas note above.
+    Two layers: the in-memory deque caps this instance exactly at the
+    limit, and the Firestore shared counter (security_ratelimit/{ip})
+    adds the other instances' counts, so the limit holds across Vercel
+    instances. The 429 response shape is unchanged.
     """
     if request.method == "OPTIONS":
         return None
@@ -1656,6 +1926,9 @@ def enforce_global_rate_limit():
         return None
     ip = _client_ip()
     now = time.monotonic()
+    now_wall = time.time()
+    shared_block = None
+    sync_state = None
     with _usage_lock:
         timestamps = _ip_requests.get(ip)
         if timestamps is None:
@@ -1672,7 +1945,41 @@ def enforce_global_rate_limit():
                 f"({RATE_LIMIT_REQUESTS_PER_MINUTE}/minute). Slow down and try again.",
                 retry_after,
             )
-        timestamps.append(now)
+        local_count = len(timestamps)
+        shared_other = _rl_fs_shared_other(ip, now_wall)
+        if local_count + shared_other >= RATE_LIMIT_REQUESTS_PER_MINUTE:
+            shared_entry = _RL_FS_SHARED.get(ip)
+            shared_window = float((shared_entry or {}).get("window_start") or 0)
+            retry_after = (
+                max(1, int(shared_window + 60 - now_wall))
+                if shared_window
+                else 60
+            )
+            shared_block = (local_count, shared_other, retry_after)
+        else:
+            timestamps.append(now)
+            _RL_FS_PENDING[ip] = int(_RL_FS_PENDING.get(ip) or 0) + 1
+            sync_state = (local_count + 1, _RL_FS_PENDING[ip])
+    if shared_block is not None:
+        local_count, shared_other, retry_after = shared_block
+        # Abuse alert (best effort, never raises): one email/hour max,
+        # and at most one rate-limit alert per IP per hour.
+        _security_alert("rate_limit", ip, {
+            "local": local_count,
+            "shared_other": shared_other,
+            "limit": RATE_LIMIT_REQUESTS_PER_MINUTE,
+        })
+        return _quota_exceeded_response(
+            "Too many requests "
+            f"({RATE_LIMIT_REQUESTS_PER_MINUTE}/minute). Slow down and try again.",
+            retry_after,
+        )
+    if sync_state is not None:
+        local_count, pending = sync_state
+        entry = _RL_FS_SHARED.get(ip)
+        due = entry is None or now - float(entry.get("checked_mono") or 0) >= RATE_LIMIT_FS_SYNC_SECONDS
+        if local_count >= _RL_FS_SYNC_MIN_LOCAL and (due or pending >= 10):
+            _rl_fs_sync(ip, now_wall, now)
     return None
 
 
