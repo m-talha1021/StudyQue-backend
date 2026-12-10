@@ -13,6 +13,10 @@ import urllib.request
 import urllib.error
 import uuid
 import ipaddress
+import hmac
+import secrets
+import smtplib
+from email.message import EmailMessage
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -3545,6 +3549,215 @@ def auth_status():
         "message": "Login and signup are handled by Firebase on the frontend. "
                    "Send the Firebase ID token as Authorization: Bearer <idToken>."
     })
+
+
+# ============================================================
+# EMAIL VERIFICATION CODES (OTP) -- Round 229
+# ============================================================
+# Signup verification uses a 6-digit code sent to the user's email
+# instead of a Firebase verification link. The frontend creates the
+# account with the Firebase SDK (the password never reaches this
+# backend), then calls these endpoints with the new user's ID token:
+#   POST /api/auth/send-otp   -> emails a fresh 6-digit code
+#   POST /api/auth/verify-otp -> checks the code, marks email verified
+# Codes are stored only as SHA-256 hashes in Firestore
+# `email_otps/{uid}` (Admin-SDK-only via the existing default-deny
+# rules, like security_waf / security_ratelimit). A code lasts 10
+# minutes, allows 5 guesses, resends wait 60 seconds, and at most 5
+# codes go out per user per day. Gmail SMTP sends the mail
+# (GMAIL_APP_PASSWORD, GMAIL_SENDER); without it send-otp answers
+# 503 so signup visibly fails instead of silently never delivering.
+
+OTP_CODE_TTL_SECONDS = 600
+OTP_MAX_ATTEMPTS = 5
+OTP_RESEND_COOLDOWN_SECONDS = 60
+OTP_MAX_SENDS_PER_DAY = 5
+_OTP_FS_COLLECTION = "email_otps"
+
+
+def _otp_doc_ref(uid):
+    return _FIRESTORE_CLIENT.collection(_OTP_FS_COLLECTION).document(uid)
+
+
+def _otp_hash(code):
+    """SHA-256 hex of a 6-digit code (what Firestore stores)."""
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def _new_otp_code():
+    """A random 6-digit code as a zero-padded string."""
+    return f"{secrets.randbelow(900000) + 100000:06d}"
+
+
+def _gmail_login_address(sender):
+    """Bare address from a sender like 'StudyQue <a@b.com>' or 'a@b.com'."""
+    if "<" in sender and ">" in sender:
+        return sender.split("<", 1)[1].split(">", 1)[0].strip()
+    return sender.strip()
+
+
+def _send_gmail_otp_email(to_email, code):
+    """Send one verification-code email through Gmail SMTP.
+
+    Raises on any failure (missing credentials, login failure, send
+    failure) so the caller can answer 503/502 instead of pretending
+    the code was sent. Never logs the code or the password.
+    """
+    app_password = (os.getenv("GMAIL_APP_PASSWORD") or "").strip()
+    sender = (os.getenv("GMAIL_SENDER") or "StudyQue <0562talha@gmail.com>").strip()
+    if not app_password or not sender:
+        raise RuntimeError("Gmail is not configured (GMAIL_APP_PASSWORD / GMAIL_SENDER).")
+    message = EmailMessage()
+    message["Subject"] = "Your StudyQue verification code"
+    message["From"] = sender
+    message["To"] = to_email
+    message.set_content(
+        "Your StudyQue verification code is:\n\n"
+        f"{code}\n\n"
+        "Enter this code in the app to verify your email address. "
+        "The code expires in 10 minutes. If you did not create a "
+        "StudyQue account, ignore this email.\n"
+    )
+    with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
+        server.starttls()
+        server.login(_gmail_login_address(sender), app_password)
+        server.send_message(message)
+
+
+@app.route("/api/auth/send-otp", methods=["POST", "OPTIONS"])
+@require_auth
+def send_verification_otp():
+    """Email a fresh 6-digit verification code to the signed-in user.
+
+    The address comes from the Firebase Auth record, never from the
+    request body, so nobody can use this to mail arbitrary addresses.
+    Answers 503 when Gmail is not configured.
+    """
+    if request.method == "OPTIONS":
+        return ("", 204)
+    uid = g.firebase_uid
+    try:
+        user_record = firebase_auth.get_user(uid)
+    except Exception as error:
+        print(f"[OTP] Auth record lookup failed ({error}).")
+        return _auth_error_response("Account not found. Please sign up again.", 401)
+    if user_record.email_verified:
+        return jsonify({"success": True, "already_verified": True})
+    email = (user_record.email or "").strip()
+    if not email:
+        return _auth_error_response("This account has no email address.", 400)
+    if not _firestore_available():
+        return _auth_error_response("Verification codes are not available right now.", 503)
+    now = time.time()
+    try:
+        snapshot = _otp_doc_ref(uid).get()
+        existing = snapshot.to_dict() if snapshot is not None and snapshot.exists else {}
+    except Exception as error:
+        print(f"[OTP] Firestore read failed ({error}).")
+        return _auth_error_response("Verification codes are not available right now.", 503)
+    existing = existing or {}
+    day = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%d")
+    sends_today = int(existing.get("sends_today") or 0) if existing.get("day") == day else 0
+    sent_at = float(existing.get("sent_at") or 0)
+    if sent_at and now - sent_at < OTP_RESEND_COOLDOWN_SECONDS:
+        retry_after = int(OTP_RESEND_COOLDOWN_SECONDS - (now - sent_at)) + 1
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": "Please wait before requesting another code.",
+                    "retry_after_seconds": retry_after,
+                }
+            ),
+            429,
+        )
+    if sends_today >= OTP_MAX_SENDS_PER_DAY:
+        return (
+            jsonify({"success": False, "error": "Too many codes sent today. Please try again tomorrow."}),
+            429,
+        )
+    code = _new_otp_code()
+    doc = {
+        "code_hash": _otp_hash(code),
+        "expires_at": now + OTP_CODE_TTL_SECONDS,
+        "attempts": 0,
+        "sends_today": sends_today + 1,
+        "day": day,
+        "sent_at": now,
+        "email": email,
+    }
+    try:
+        _otp_doc_ref(uid).set(doc)
+    except Exception as error:
+        print(f"[OTP] Firestore write failed ({error}).")
+        return _auth_error_response("Verification codes are not available right now.", 503)
+    try:
+        _send_gmail_otp_email(email, code)
+    except Exception as error:
+        print(f"[OTP] Gmail send failed ({error}).")
+        try:
+            _otp_doc_ref(uid).delete()
+        except Exception:
+            pass
+        return _auth_error_response("Could not send the verification email. Please try again.", 502)
+    return jsonify({"success": True, "expires_in_seconds": OTP_CODE_TTL_SECONDS})
+
+
+@app.route("/api/auth/verify-otp", methods=["POST", "OPTIONS"])
+@require_auth
+def verify_verification_otp():
+    """Check a 6-digit verification code and mark the email verified.
+
+    Body: {"code": "123456"}. Five wrong guesses or an expired code
+    invalidate the code; the user requests a fresh one with send-otp.
+    """
+    if request.method == "OPTIONS":
+        return ("", 204)
+    uid = g.firebase_uid
+    payload = request.get_json(silent=True) or {}
+    code = str(payload.get("code") or "").strip()
+    if len(code) != 6 or not code.isdigit():
+        return _auth_error_response("Enter the 6-digit code from your email.", 400)
+    if not _firestore_available():
+        return _auth_error_response("Verification codes are not available right now.", 503)
+    try:
+        snapshot = _otp_doc_ref(uid).get()
+        data = snapshot.to_dict() if snapshot is not None and snapshot.exists else None
+    except Exception as error:
+        print(f"[OTP] Firestore read failed ({error}).")
+        return _auth_error_response("Verification codes are not available right now.", 503)
+    if not data:
+        return _auth_error_response("No verification code found. Request a new one.", 400)
+    now = time.time()
+    if now > float(data.get("expires_at") or 0):
+        try:
+            _otp_doc_ref(uid).delete()
+        except Exception:
+            pass
+        return _auth_error_response("This code has expired. Request a new one.", 400)
+    attempts = int(data.get("attempts") or 0)
+    if attempts >= OTP_MAX_ATTEMPTS:
+        try:
+            _otp_doc_ref(uid).delete()
+        except Exception:
+            pass
+        return _auth_error_response("Too many incorrect attempts. Request a new code.", 400)
+    if not hmac.compare_digest(str(data.get("code_hash") or ""), _otp_hash(code)):
+        try:
+            _otp_doc_ref(uid).update({"attempts": attempts + 1})
+        except Exception as error:
+            print(f"[OTP] Firestore attempt update failed ({error}).")
+        return _auth_error_response("Incorrect code. Please try again.", 400)
+    try:
+        firebase_auth.update_user(uid, email_verified=True)
+    except Exception as error:
+        print(f"[OTP] Marking email verified failed ({error}).")
+        return _auth_error_response("Could not verify your email. Please try again.", 502)
+    try:
+        _otp_doc_ref(uid).delete()
+    except Exception:
+        pass
+    return jsonify({"success": True, "verified": True})
 
 
 @app.route("/api/quota", methods=["GET", "OPTIONS"])
