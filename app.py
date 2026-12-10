@@ -2871,38 +2871,65 @@ LANGUAGE_SCRIPT = {
 }
 
 
+# Language name -> ISO 639-1 code for the Whisper `language` parameter.
+# Only languages the UI offers (or the backend recognises) are listed.
+TRANSCRIPTION_LANGUAGE_CODES = {
+    "english": "en",
+    "urdu": "ur",
+    "arabic": "ar",
+    "hindi": "hi",
+    "persian": "fa",
+    "pashto": "ps",
+    "punjabi": "pa",
+    "sindhi": "sd",
+    "dari": "fa",
+    "bengali": "bn",
+    "russian": "ru",
+    "ukrainian": "uk",
+    "hebrew": "he",
+    "greek": "el",
+    "thai": "th",
+    "tamil": "ta",
+    "telugu": "te",
+    "chinese": "zh",
+    "japanese": "ja",
+    "korean": "ko",
+    "kashmiri": "ks",
+    "balochi": "bal",
+}
+
+
+def transcription_language_code(language_hint):
+    """ISO 639-1 code for a transcription language hint, or None.
+
+    Passed to the Whisper API so a language the user explicitly selected
+    (for example Urdu) is locked in: Whisper skips auto-detection and
+    cannot answer in a different language.
+    """
+    if not language_hint:
+        return None
+    return TRANSCRIPTION_LANGUAGE_CODES.get(language_hint)
+
+
 def build_transcription_prompt(language_hint=None):
-    """Transcribe multilingual audio without translating or changing scripts."""
-    lines = [
-        "Transcribe all spoken words in this audio verbatim.",
-        "This recording may contain multiple languages, including Urdu, Arabic, and English.",
-        "Detect language changes throughout the recording, not just at the beginning.",
-        "Preserve each language in its original spoken language and native writing system.",
-        "Write Urdu in Urdu script, Arabic in Arabic script, and English in Latin letters.",
-        "For English mixed with Urdu, keep English words in English letters and Urdu words in Urdu script.",
-        "For Urdu mixed with Arabic, keep Urdu and Arabic words in their respective original scripts.",
-        "Do not translate, romanize, transliterate, summarize, or paraphrase.",
-        "Do not convert Urdu into Hindi or Hindi into Urdu.",
-        "Do not force all words into one language or one writing system.",
-        "Preserve the original order of speech, including code-switching and sentences containing multiple languages.",
-        "Output ONLY the transcript text, with no headings, language labels, translations, timestamps, or commentary.",
-        "Ignore music, humming, instrumental audio, and other non-speech sounds.",
-        "Do not include labels such as [Music], [Applause], or [Silence].",
-        "If there are two speakers in the audio then write it as [Speaker 1] or [Speaker 2] before the dialouge or talk respectively",
-        "If there is no intelligible speech, return an empty response.",
-    ]
+    """Short transcription prompt.
 
-    # Apply a language-specific hint only when the caller explicitly supplies one.
-    # In automatic mode, leave language_hint empty so mixed languages are preserved.
-    if language_hint and language_hint in NATIVE_SCRIPT_HINTS:
-        script = NATIVE_SCRIPT_HINTS[language_hint]
-        lines.insert(
-            1,
-            f"The user selected {language_hint}; write that language in {script}. "
-            "Still preserve any other languages in the recording in their own scripts.",
+    Kept deliberately short: a long, rule-heavy prompt is echoed back by
+    the model as hallucinated transcript text (it repeats the instructions
+    instead of transcribing the speech). Only the essentials remain:
+    transcribe verbatim, in the spoken language and its native script,
+    without translating or adding commentary.
+    """
+    if language_hint and language_hint in TRANSCRIPTION_LANGUAGE_CODES:
+        return (
+            f"Transcribe the spoken words verbatim in {language_hint}, "
+            "written in its native script. "
+            "Do not translate, summarize, or add commentary."
         )
-
-    return "\n".join(lines)
+    return (
+        "Transcribe the spoken words verbatim in the language spoken. "
+        "Do not translate, summarize, or add commentary."
+    )
 
 
 # Spoken-language detection is used to lock the transcript language. Without
@@ -3241,6 +3268,7 @@ def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
 
     last_error = None
     prompt_text = build_transcription_prompt(language_hint)
+    language_code = transcription_language_code(language_hint)
     for model_name in GROQ_TRANSCRIPTION_MODELS:
         try:
             print(f"[Transcription] Trying Groq model: {model_name}")
@@ -3249,6 +3277,7 @@ def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
                 file=(filename, io.BytesIO(file_bytes), mime_type),
                 prompt=prompt_text[:800],
                 temperature=0.0,
+                **({"language": language_code} if language_code else {}),
             )
             candidate = (getattr(transcription, "text", "") or "").strip()
             if candidate:
@@ -3270,6 +3299,7 @@ def transcribe_with_openai(file_bytes, filename, mime_type, language_hint=None):
         return ""
     last_error = None
     prompt_text = build_transcription_prompt(language_hint)
+    language_code = transcription_language_code(language_hint)
 
     for model_name in TRANSCRIPTION_MODELS:
         try:
@@ -3277,6 +3307,7 @@ def transcribe_with_openai(file_bytes, filename, mime_type, language_hint=None):
                 model=model_name,
                 file=(filename, io.BytesIO(file_bytes), mime_type),
                 prompt=prompt_text,
+                **({"language": language_code} if language_code else {}),
             )
             candidate = (getattr(transcription, "text", "") or "").strip()
             if candidate:
