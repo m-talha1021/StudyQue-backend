@@ -3646,6 +3646,76 @@ _GMAIL_SMTP_CONN = None
 _GMAIL_SMTP_LOCK = threading.Lock()
 
 
+# StudyQue logo for the verification email header: a 96x96 PNG
+# of the white "S" + purple dot on flat indigo #1e1b4b,
+# base64-encoded so the email can embed it by CID without a
+# hosted image file. The tile is flat indigo, so it blends
+# into the header indigo band.
+_STUDYQUE_LOGO_PNG_B64 = (
+    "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"
+)
+
 def _send_gmail_otp_email(to_email, code, name=None):
     """Send one verification-code email through Gmail SMTP.
 
@@ -3691,6 +3761,8 @@ def _send_gmail_otp_email(to_email, code, name=None):
         '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
         'style="max-width:520px;background-color:#ffffff;border-radius:16px;overflow:hidden;">'
         '<tr><td style="background-color:#1e1b4b;padding:28px 32px;text-align:center;">'
+        '<img src="cid:studyque-logo" alt="StudyQue" width="56" height="56" '
+        'style="display:block;margin:0 auto 12px auto;" />'
         '<div style="color:#ffffff;font-size:26px;font-weight:bold;letter-spacing:0.5px;">StudyQue</div>'
         '<div style="color:#c7d2fe;font-size:13px;margin-top:6px;">Study smarter, understand faster.</div>'
         '</td></tr>'
@@ -3715,6 +3787,25 @@ def _send_gmail_otp_email(to_email, code, name=None):
         '</td></tr></table></body></html>'
     )
     message.add_alternative(html_body, subtype="html")
+    # Embed the StudyQue logo in the header (referenced as
+    # cid:studyque-logo above). It is decorative: if the embed fails
+    # for any reason, the code email must still go out.
+    try:
+        # add_related on the top-level message raises
+        # 'Cannot convert alternative to related', so attach the
+        # logo to the HTML part itself.
+        html_part = next(
+            part for part in message.iter_parts()
+            if part.get_content_type() == "text/html"
+        )
+        html_part.add_related(
+            base64.b64decode(_STUDYQUE_LOGO_PNG_B64),
+            maintype="image",
+            subtype="png",
+            cid="studyque-logo",
+        )
+    except Exception:
+        pass
     with _GMAIL_SMTP_LOCK:
         try:
             if _GMAIL_SMTP_CONN is None:
