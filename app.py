@@ -369,6 +369,7 @@ def require_auth(route):
             return _auth_error_response("Invalid Firebase ID token.", 401)
         g.firebase_uid = uid
         g.firebase_email = (decoded or {}).get("email")
+        g.firebase_email_verified = bool((decoded or {}).get("email_verified"))
         return route(*args, **kwargs)
     return wrapper
 
@@ -3567,6 +3568,11 @@ def auth_status():
 # codes go out per user per day. Gmail SMTP sends the mail
 # (GMAIL_APP_PASSWORD, GMAIL_SENDER); without it send-otp answers
 # 503 so signup visibly fails instead of silently never delivering.
+# Speed: send-otp reads the email + verified flag from the signed ID
+# token (no get_user round trip) and reuses one logged-in SMTP
+# connection per warm instance. Security: codes are secrets-random,
+# SHA-256 hashed, 10-minute expiry, 5 guesses, constant-time
+# compare, 60s resend cooldown, 5 sends/day, per-IP rate limit.
 
 OTP_CODE_TTL_SECONDS = 600
 OTP_MAX_ATTEMPTS = 5
@@ -3596,13 +3602,28 @@ def _gmail_login_address(sender):
     return sender.strip()
 
 
+# One shared Gmail SMTP connection, reused across sends on a warm
+# instance so a code does not pay the TCP + TLS + login handshake
+# every time. Guarded by a lock: Flask serves threads concurrently
+# and one SMTP connection cannot interleave two sends. Env vars only
+# change on redeploy (which restarts the process), so the cached
+# connection's login never goes stale that way; a dead connection is
+# dropped and rebuilt once, then the send is retried.
+_GMAIL_SMTP_CONN = None
+_GMAIL_SMTP_LOCK = threading.Lock()
+
+
 def _send_gmail_otp_email(to_email, code):
     """Send one verification-code email through Gmail SMTP.
 
-    Raises on any failure (missing credentials, login failure, send
-    failure) so the caller can answer 503/502 instead of pretending
-    the code was sent. Never logs the code or the password.
+    Reuses the shared logged-in connection (see _GMAIL_SMTP_CONN).
+    A stale connection is rebuilt once and the send retried; auth
+    failures are NOT retried. Raises on any failure (missing
+    credentials, login failure, send failure) so the caller can
+    answer 503/502 instead of pretending the code was sent. Never
+    logs the code or the password.
     """
+    global _GMAIL_SMTP_CONN
     app_password = (os.getenv("GMAIL_APP_PASSWORD") or "").strip()
     sender = (os.getenv("GMAIL_SENDER") or "StudyQue <0562talha@gmail.com>").strip()
     if not app_password or not sender:
@@ -3618,10 +3639,36 @@ def _send_gmail_otp_email(to_email, code):
         "The code expires in 10 minutes. If you did not create a "
         "StudyQue account, ignore this email.\n"
     )
-    with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-        server.starttls()
-        server.login(_gmail_login_address(sender), app_password)
-        server.send_message(message)
+    with _GMAIL_SMTP_LOCK:
+        try:
+            if _GMAIL_SMTP_CONN is None:
+                _GMAIL_SMTP_CONN = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+                _GMAIL_SMTP_CONN.starttls()
+                _GMAIL_SMTP_CONN.login(_gmail_login_address(sender), app_password)
+            _GMAIL_SMTP_CONN.send_message(message)
+            return
+        except OSError as error:
+            # SMTP errors are OSErrors too (SMTPException subclasses
+            # OSError), but only a dead connection is worth one
+            # rebuild + retry: auth/sender/data failures must fail
+            # at once instead of paying for a second attempt.
+            if isinstance(error, smtplib.SMTPException) and not isinstance(
+                error, smtplib.SMTPServerDisconnected
+            ):
+                raise
+            # The cached connection went stale (the server closed it
+            # while idle) or the network dropped. Drop it, reconnect
+            # once, retry the send.
+            try:
+                if _GMAIL_SMTP_CONN is not None:
+                    _GMAIL_SMTP_CONN.close()
+            except Exception:
+                pass
+            _GMAIL_SMTP_CONN = None
+        _GMAIL_SMTP_CONN = smtplib.SMTP("smtp.gmail.com", 587, timeout=15)
+        _GMAIL_SMTP_CONN.starttls()
+        _GMAIL_SMTP_CONN.login(_gmail_login_address(sender), app_password)
+        _GMAIL_SMTP_CONN.send_message(message)
 
 
 @app.route("/api/auth/send-otp", methods=["POST", "OPTIONS"])
@@ -3636,14 +3683,14 @@ def send_verification_otp():
     if request.method == "OPTIONS":
         return ("", 204)
     uid = g.firebase_uid
-    try:
-        user_record = firebase_auth.get_user(uid)
-    except Exception as error:
-        print(f"[OTP] Auth record lookup failed ({error}).")
-        return _auth_error_response("Account not found. Please sign up again.", 401)
-    if user_record.email_verified:
+    # The email and its verified flag come from the signed ID token
+    # require_auth already decoded - no extra Admin SDK round trip
+    # before sending. A stale token can say unverified when the
+    # account was just verified elsewhere; the only cost is one
+    # unnecessary code, and verify-otp still marks it verified.
+    if getattr(g, "firebase_email_verified", False):
         return jsonify({"success": True, "already_verified": True})
-    email = (user_record.email or "").strip()
+    email = (getattr(g, "firebase_email", "") or "").strip()
     if not email:
         return _auth_error_response("This account has no email address.", 400)
     if not _firestore_available():
