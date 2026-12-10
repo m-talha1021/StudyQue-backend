@@ -3,6 +3,7 @@ import io
 import re
 import base64
 import hashlib
+import html
 import tempfile
 import threading
 import time
@@ -370,6 +371,7 @@ def require_auth(route):
         g.firebase_uid = uid
         g.firebase_email = (decoded or {}).get("email")
         g.firebase_email_verified = bool((decoded or {}).get("email_verified"))
+        g.firebase_name = (decoded or {}).get("name")
         return route(*args, **kwargs)
     return wrapper
 
@@ -3644,9 +3646,14 @@ _GMAIL_SMTP_CONN = None
 _GMAIL_SMTP_LOCK = threading.Lock()
 
 
-def _send_gmail_otp_email(to_email, code):
+def _send_gmail_otp_email(to_email, code, name=None):
     """Send one verification-code email through Gmail SMTP.
 
+    Multipart: a plain-text part for clients that do not render
+    HTML, plus a styled HTML part with the StudyQue brand and the
+    code in a large, spaced-out box. The greeting uses the user's
+    name when known ("Hi Sara,") and "Hi there," otherwise. The
+    name is HTML-escaped before it goes into the HTML part.
     Reuses the shared logged-in connection (see _GMAIL_SMTP_CONN).
     A stale connection is rebuilt once and the send retried; auth
     failures are NOT retried. Raises on any failure (missing
@@ -3659,17 +3666,55 @@ def _send_gmail_otp_email(to_email, code):
     sender = (os.getenv("GMAIL_SENDER") or "StudyQue <0562talha@gmail.com>").strip()
     if not app_password or not sender:
         raise RuntimeError("Gmail is not configured (GMAIL_APP_PASSWORD / GMAIL_SENDER).")
+    display_name = (name or "").strip()
+    greeting = ("Hi %s," % display_name) if display_name else "Hi there,"
     message = EmailMessage()
     message["Subject"] = "Your StudyQue verification code"
     message["From"] = sender
     message["To"] = to_email
     message.set_content(
+        greeting + "\n\n"
         "Your StudyQue verification code is:\n\n"
         f"{code}\n\n"
         "Enter this code in the app to verify your email address. "
         "The code expires in 10 minutes. If you did not create a "
         "StudyQue account, ignore this email.\n"
     )
+    safe_greeting = ("Hi %s," % html.escape(display_name)) if display_name else "Hi there,"
+    html_body = (
+        '<!DOCTYPE html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '</head><body style="margin:0;padding:0;background-color:#f4f4f5;'
+        'font-family:Arial,Helvetica,sans-serif;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'style="background-color:#f4f4f5;"><tr><td align="center" style="padding:32px 16px;">'
+        '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" '
+        'style="max-width:520px;background-color:#ffffff;border-radius:16px;overflow:hidden;">'
+        '<tr><td style="background-color:#1e1b4b;padding:28px 32px;text-align:center;">'
+        '<div style="color:#ffffff;font-size:26px;font-weight:bold;letter-spacing:0.5px;">StudyQue</div>'
+        '<div style="color:#c7d2fe;font-size:13px;margin-top:6px;">Study smarter, understand faster.</div>'
+        '</td></tr>'
+        '<tr><td style="padding:32px 32px 8px 32px;color:#18181b;font-size:16px;line-height:1.6;">'
+        '<p style="margin:0 0 16px 0;">' + safe_greeting + '</p>'
+        '<p style="margin:0 0 24px 0;">Use the code below to verify your email address '
+        'and finish setting up your StudyQue account.</p></td></tr>'
+        '<tr><td align="center" style="padding:0 32px 8px 32px;">'
+        '<div style="background-color:#eef2ff;border:1px solid #c7d2fe;border-radius:12px;padding:20px 16px;">'
+        '<div style="font-size:36px;font-weight:bold;letter-spacing:10px;color:#1e1b4b;">'
+        + code + '</div></div></td></tr>'
+        '<tr><td style="padding:16px 32px 8px 32px;color:#52525b;font-size:14px;line-height:1.6;text-align:center;">'
+        '<p style="margin:0;">This code expires in <b>10 minutes</b>.</p></td></tr>'
+        '<tr><td style="padding:8px 32px 32px 32px;color:#71717a;font-size:13px;line-height:1.6;text-align:center;">'
+        '<p style="margin:0;">If you did not create a StudyQue account, you can safely ignore this email.</p></td></tr>'
+        '<tr><td style="border-top:1px solid #e4e4e7;padding:20px 32px;text-align:center;color:#a1a1aa;font-size:12px;line-height:1.6;">'
+        '<p style="margin:0;">StudyQue - Study smarter, understand faster.</p>'
+        '<p style="margin:4px 0 0 0;"><a href="https://studyque-ai.vercel.app" '
+        'style="color:#4f46e5;text-decoration:none;">studyque-ai.vercel.app</a></p></td></tr>'
+        '</table>'
+        '<p style="color:#a1a1aa;font-size:11px;margin:16px 0 0 0;">This is an automated email. Please do not reply.</p>'
+        '</td></tr></table></body></html>'
+    )
+    message.add_alternative(html_body, subtype="html")
     with _GMAIL_SMTP_LOCK:
         try:
             if _GMAIL_SMTP_CONN is None:
@@ -3769,8 +3814,15 @@ def send_verification_otp():
     except Exception as error:
         print(f"[OTP] Firestore write failed ({error}).")
         return _auth_error_response("Verification codes are not available right now.", 503)
+    # The name is only a greeting in the user's own email, so it may
+    # come from the request body (the app knows the name the user
+    # typed) or from the token's "name" claim; either may be missing.
+    payload = request.get_json(silent=True) or {}
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        name = (getattr(g, "firebase_name", "") or "").strip()
     try:
-        _send_gmail_otp_email(email, code)
+        _send_gmail_otp_email(email, code, name or None)
     except Exception as error:
         print(f"[OTP] Gmail send failed ({error}).")
         try:
