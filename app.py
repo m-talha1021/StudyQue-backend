@@ -56,10 +56,34 @@ from waf import inspect_request as waf_inspect_request
 # API KEYS
 # ============================================================
 
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+# Key pools: every provider accepts MULTIPLE API keys as a
+# comma-separated list, in either the plural or the singular env var
+# (e.g. GEMINI_API_KEYS=keyA,keyB or GEMINI_API_KEY=keyA,keyB). Keys are
+# tried in order; when one hits its quota/rate limit (or is rejected
+# as invalid), the next key for the same provider is tried before
+# the chain falls through to the next provider. Quota is per
+# provider account/project, so rotation only helps across separate
+# accounts -- two keys from the same account share one quota.
+def _parse_api_keys(*env_names):
+    keys = []
+    for env_name in env_names:
+        for part in os.getenv(env_name, "").split(","):
+            part = part.strip()
+            if part and part not in keys:
+                keys.append(part)
+    return keys
+
+
+GEMINI_API_KEYS = _parse_api_keys("GEMINI_API_KEYS", "GEMINI_API_KEY")
+GROQ_API_KEYS = _parse_api_keys("GROQ_API_KEYS", "GROQ_API_KEY")
+OPENROUTER_API_KEYS = _parse_api_keys("OPENROUTER_API_KEYS", "OPENROUTER_API_KEY")
+OPENAI_API_KEYS = _parse_api_keys("OPENAI_API_KEYS", "OPENAI_API_KEY")
+
+# Backward-compatible single-key names (first key of each pool).
+GEMINI_API_KEY = GEMINI_API_KEYS[0] if GEMINI_API_KEYS else ""
+GROQ_API_KEY = GROQ_API_KEYS[0] if GROQ_API_KEYS else ""
+OPENROUTER_API_KEY = OPENROUTER_API_KEYS[0] if OPENROUTER_API_KEYS else ""
+OPENAI_API_KEY = OPENAI_API_KEYS[0] if OPENAI_API_KEYS else ""
 # OpenAI is disabled by default to avoid accidental paid API calls.
 # Set ENABLE_OPENAI_FALLBACK=true only if you want to use it as a paid fallback.
 ENABLE_OPENAI_FALLBACK = os.getenv("ENABLE_OPENAI_FALLBACK", "false").strip().lower() in {"1", "true", "yes", "on"}
@@ -90,7 +114,7 @@ if not GEMINI_API_KEY:
 # (default 2 = initial attempt + 1 retry). 45s still leaves room for a
 # legitimately slow long generation and for audio transcription of a
 # 55s chunk; the fallback keeps the app booting on older SDKs.
-def _build_gemini_client():
+def _build_gemini_client(api_key):
     try:
         http_options = types.HttpOptions(
             timeout=int(os.getenv("GEMINI_TIMEOUT_MS", "30000")),
@@ -98,13 +122,14 @@ def _build_gemini_client():
                 attempts=int(os.getenv("GEMINI_RETRY_ATTEMPTS", "1")),
             ),
         )
-        return genai.Client(api_key=GEMINI_API_KEY, http_options=http_options)
+        return genai.Client(api_key=api_key, http_options=http_options)
     except Exception as error:
         print(f"[Providers] Gemini HttpOptions unsupported ({error}); using default client options.")
-        return genai.Client(api_key=GEMINI_API_KEY)
+        return genai.Client(api_key=api_key)
 
 
-client = _build_gemini_client()
+gemini_clients = [_build_gemini_client(key) for key in GEMINI_API_KEYS]
+client = gemini_clients[0]
 
 
 # ============================================================
@@ -113,19 +138,20 @@ client = _build_gemini_client()
 
 # Groq and OpenRouter both expose OpenAI-compatible APIs, so the existing
 # openai SDK can call them by changing base_url. These clients are optional.
-groq_client = None
-if GROQ_API_KEY:
-    groq_client = OpenAI(
-        api_key=GROQ_API_KEY,
+groq_clients = [
+    OpenAI(
+        api_key=key,
         base_url="https://api.groq.com/openai/v1",
         timeout=float(os.getenv("GROQ_TIMEOUT_SECONDS", "12")),
         max_retries=0,
     )
+    for key in GROQ_API_KEYS
+]
+groq_client = groq_clients[0] if groq_clients else None
 
-openrouter_client = None
-if OPENROUTER_API_KEY:
-    openrouter_client = OpenAI(
-        api_key=OPENROUTER_API_KEY,
+openrouter_clients = [
+    OpenAI(
+        api_key=key,
         base_url="https://openrouter.ai/api/v1",
         timeout=float(os.getenv("OPENROUTER_TIMEOUT_SECONDS", "12")),
         max_retries=0,
@@ -134,14 +160,90 @@ if OPENROUTER_API_KEY:
             "X-Title": os.getenv("OPENROUTER_APP_NAME", "StudyQue"),
         },
     )
+    for key in OPENROUTER_API_KEYS
+]
+openrouter_client = openrouter_clients[0] if openrouter_clients else None
 
-openai_client = None
-if OPENAI_API_KEY and ENABLE_OPENAI_FALLBACK:
-    openai_client = OpenAI(
-        api_key=OPENAI_API_KEY,
-        timeout=30.0,
-        max_retries=0,
+openai_clients = []
+if ENABLE_OPENAI_FALLBACK:
+    openai_clients = [
+        OpenAI(api_key=key, timeout=30.0, max_retries=0)
+        for key in OPENAI_API_KEYS
+    ]
+openai_client = openai_clients[0] if openai_clients else None
+
+
+# ============================================================
+# API KEY POOL COOLDOWNS
+# ============================================================
+
+# When a key hits its quota/rate limit (or is rejected as invalid),
+# it is sidelined for a cooldown so later requests go straight to a
+# working key instead of paying a failed round-trip every time.
+# State is per-instance memory (like the WAF/rate-limit caches): a
+# cold start forgets it and simply re-learns on the first failure.
+# Default 10 minutes: long enough to ride out per-minute limits,
+# short enough that a daily-quota key is retried soon after reset.
+_KEY_COOLDOWN_SECONDS = float(os.getenv("API_KEY_COOLDOWN_SECONDS", "600"))
+_key_cooldowns = {}
+_key_cooldown_lock = threading.Lock()
+
+
+def _key_in_cooldown(provider, key_index):
+    with _key_cooldown_lock:
+        until = _key_cooldowns.get((provider, key_index), 0)
+    return time.time() < until
+
+
+def _mark_key_cooldown(provider, key_index):
+    with _key_cooldown_lock:
+        _key_cooldowns[(provider, key_index)] = (
+            time.time() + _KEY_COOLDOWN_SECONDS
+        )
+    print(
+        f"[Providers] {provider} key #{key_index + 1} sidelined for "
+        f"{int(_KEY_COOLDOWN_SECONDS)}s (quota/auth error)."
     )
+
+
+def _is_quota_or_auth_error(error):
+    """True when rotating to the provider's next API key may succeed:
+    quota/rate-limit exhaustion or a rejected key. Other failures
+    (bad request, model unavailable, safety block) would fail the
+    same way on every key, so they keep the old next-model path."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(error, "code", None)
+    if status in (401, 402, 429):
+        return True
+    text = str(error).lower()
+    markers = (
+        "resource_exhausted",
+        "resource exhausted",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "quota",
+        "insufficient_quota",
+        "insufficient credits",
+        "api key not valid",
+        "invalid api key",
+        "invalid_api_key",
+        "unauthorized",
+    )
+    return any(marker in text for marker in markers)
+
+
+def _provider_attempts(provider, models, clients):
+    """Yield (model, key_index, client) in model-major order --
+    best model across all keys before the next model -- skipping
+    keys currently in quota cooldown."""
+    for model_name in models:
+        for key_index, provider_client in enumerate(clients):
+            if _key_in_cooldown(provider, key_index):
+                continue
+            yield model_name, key_index, provider_client
+
 
 
 # ============================================================
@@ -209,10 +311,10 @@ OPENAI_MODELS = [
     if model.strip()
 ]
 
-print(f"[Providers] Gemini configured: {bool(GEMINI_API_KEY)}")
-print(f"[Providers] Groq configured: {bool(GROQ_API_KEY)}")
-print(f"[Providers] OpenRouter configured: {bool(OPENROUTER_API_KEY)}")
-print(f"[Providers] OpenAI paid fallback enabled: {openai_client is not None}")
+print(f"[Providers] Gemini configured: {bool(GEMINI_API_KEYS)} ({len(GEMINI_API_KEYS)} key(s))")
+print(f"[Providers] Groq configured: {bool(GROQ_API_KEYS)} ({len(GROQ_API_KEYS)} key(s))")
+print(f"[Providers] OpenRouter configured: {bool(OPENROUTER_API_KEYS)} ({len(OPENROUTER_API_KEYS)} key(s))")
+print(f"[Providers] OpenAI paid fallback enabled: {openai_client is not None} ({len(openai_clients)} key(s))")
 
 
 # ============================================================
@@ -2409,15 +2511,17 @@ def generate_ai_response(
         prompt = prompt[:max_prompt_chars] + "\n\n[Context shortened to fit the configured request limit.]"
 
     # 1. Groq chat models
-    if groq_client is not None:
-        for model_name in GROQ_MODELS:
+    if groq_clients:
+        for model_name, key_index, provider_client in _provider_attempts(
+            "Groq", GROQ_MODELS, groq_clients
+        ):
             try:
                 print(f"[AI] Trying Groq model: {model_name}")
                 messages = []
                 if system_instruction:
                     messages.append({"role": "system", "content": system_instruction})
                 messages.append({"role": "user", "content": prompt})
-                response = groq_client.chat.completions.create(
+                response = provider_client.chat.completions.create(
                     model=model_name,
                     messages=messages,
                     temperature=temperature,
@@ -2433,6 +2537,8 @@ def generate_ai_response(
             except Exception as error:
                 last_error = error
                 print(f"[AI] Groq failed: {model_name}: {error}")
+                if _is_quota_or_auth_error(error):
+                    _mark_key_cooldown("Groq", key_index)
     else:
         print("[AI] GROQ_API_KEY is not configured; skipping Groq.")
 
@@ -2441,10 +2547,12 @@ def generate_ai_response(
     # (400/404) or an empty response reaches the backup immediately, and the
     # client's own 2-attempt retry already absorbs transient 429s within Lite,
     # so the backup only costs extra time in the rare double-timeout case.
-    for model_name in GEMINI_MODELS[:2]:
+    for model_name, key_index, gemini_client in _provider_attempts(
+        "Gemini", GEMINI_MODELS[:2], gemini_clients
+    ):
         try:
             print(f"[AI] Trying Gemini model: {model_name}")
-            response = client.models.generate_content(
+            response = gemini_client.models.generate_content(
                 model=model_name,
                 contents=prompt,
                 config=_gemini_generation_config(
@@ -2461,18 +2569,22 @@ def generate_ai_response(
         except Exception as error:
             last_error = error
             print(f"[AI] Gemini failed: {model_name}: {error}")
+            if _is_quota_or_auth_error(error):
+                _mark_key_cooldown("Gemini", key_index)
 
     # 3. OpenRouter free-only router. openrouter/free selects a free model;
     # never silently fall back to paid models.
-    if openrouter_client is not None:
-        for model_name in OPENROUTER_MODELS:
+    if openrouter_clients:
+        for model_name, key_index, provider_client in _provider_attempts(
+            "OpenRouter", OPENROUTER_MODELS, openrouter_clients
+        ):
             try:
                 print(f"[AI] Trying OpenRouter model: {model_name}")
                 messages = []
                 if system_instruction:
                     messages.append({"role": "system", "content": system_instruction})
                 messages.append({"role": "user", "content": prompt})
-                response = openrouter_client.chat.completions.create(
+                response = provider_client.chat.completions.create(
                     model=model_name,
                     messages=messages,
                     temperature=temperature,
@@ -2488,12 +2600,16 @@ def generate_ai_response(
             except Exception as error:
                 last_error = error
                 print(f"[AI] OpenRouter failed: {model_name}: {error}")
+                if _is_quota_or_auth_error(error):
+                    _mark_key_cooldown("OpenRouter", key_index)
     else:
         print("[AI] OPENROUTER_API_KEY is not configured; skipping OpenRouter.")
 
     # 4. Optional OpenAI paid fallback
-    if openai_client is not None:
-        for model_name in OPENAI_MODELS:
+    if openai_clients:
+        for model_name, key_index, provider_client in _provider_attempts(
+            "OpenAI", OPENAI_MODELS, openai_clients
+        ):
             try:
                 print(f"[AI] Trying optional OpenAI model: {model_name}")
                 request_args = {
@@ -2503,7 +2619,7 @@ def generate_ai_response(
                 }
                 if system_instruction:
                     request_args["instructions"] = system_instruction
-                response = openai_client.responses.create(**request_args)
+                response = provider_client.responses.create(**request_args)
                 candidate = (getattr(response, "output_text", "") or "").strip()
                 if candidate:
                     print(f"[AI] OpenAI succeeded: {model_name}")
@@ -2512,6 +2628,8 @@ def generate_ai_response(
             except Exception as error:
                 last_error = error
                 print(f"[AI] OpenAI failed: {model_name}: {error}")
+                if _is_quota_or_auth_error(error):
+                    _mark_key_cooldown("OpenAI", key_index)
     else:
         print("[AI] Optional OpenAI fallback disabled or OPENAI_API_KEY missing.")
 
@@ -2575,9 +2693,9 @@ def _chat_token_stream(client, provider, model_name, messages, temperature, max_
             yield text
 
 
-def _gemini_token_stream(model_name, prompt, system_instruction, temperature, max_output_tokens):
+def _gemini_token_stream(gemini_client, model_name, prompt, system_instruction, temperature, max_output_tokens):
     """Yield text deltas from a Gemini streaming generate call."""
-    stream = client.models.generate_content_stream(
+    stream = gemini_client.models.generate_content_stream(
         model=model_name,
         contents=prompt,
         config=_gemini_generation_config(
@@ -2592,7 +2710,7 @@ def _gemini_token_stream(model_name, prompt, system_instruction, temperature, ma
             yield text
 
 
-def _openai_token_stream(model_name, prompt, system_instruction, max_output_tokens):
+def _openai_token_stream(provider_client, model_name, prompt, system_instruction, max_output_tokens):
     """Yield text deltas from an OpenAI Responses API stream."""
     request_args = {
         "model": model_name,
@@ -2602,7 +2720,7 @@ def _openai_token_stream(model_name, prompt, system_instruction, max_output_toke
     }
     if system_instruction:
         request_args["instructions"] = system_instruction
-    stream = openai_client.responses.create(**request_args)
+    stream = provider_client.responses.create(**request_args)
     for event in stream:
         if getattr(event, "type", "") == "response.output_text.delta":
             text = getattr(event, "delta", "") or ""
@@ -2638,55 +2756,69 @@ def generate_ai_response_stream(
 
     attempts = []
 
-    if groq_client is not None:
-        for model_name in GROQ_MODELS:
+    if groq_clients:
+        for model_name, key_index, provider_client in _provider_attempts(
+            "Groq", GROQ_MODELS, groq_clients
+        ):
             attempts.append((
                 "Groq",
                 model_name,
-                lambda model=model_name: _chat_token_stream(
-                    groq_client, "Groq", model, messages, temperature,
+                key_index,
+                lambda model=model_name, pool_client=provider_client: _chat_token_stream(
+                    pool_client, "Groq", model, messages, temperature,
                     max_output_tokens
                 ),
             ))
     else:
         print("[AI-stream] GROQ_API_KEY is not configured; skipping Groq.")
 
-    for model_name in GEMINI_MODELS[:2]:
+    for model_name, key_index, gemini_client in _provider_attempts(
+        "Gemini", GEMINI_MODELS[:2], gemini_clients
+    ):
         attempts.append((
             "Gemini",
             model_name,
-            lambda model=model_name: _gemini_token_stream(
-                model, prompt, system_instruction, temperature,
+            key_index,
+            lambda model=model_name, pool_client=gemini_client: _gemini_token_stream(
+                pool_client, model, prompt, system_instruction, temperature,
                 max_output_tokens
             ),
         ))
 
-    if openrouter_client is not None:
-        for model_name in OPENROUTER_MODELS:
+    if openrouter_clients:
+        for model_name, key_index, provider_client in _provider_attempts(
+            "OpenRouter", OPENROUTER_MODELS, openrouter_clients
+        ):
             attempts.append((
                 "OpenRouter",
                 model_name,
-                lambda model=model_name: _chat_token_stream(
-                    openrouter_client, "OpenRouter", model, messages,
+                key_index,
+                lambda model=model_name, pool_client=provider_client: _chat_token_stream(
+                    pool_client, "OpenRouter", model, messages,
                     temperature, max_output_tokens
                 ),
             ))
     else:
         print("[AI-stream] OPENROUTER_API_KEY is not configured; skipping OpenRouter.")
 
-    if openai_client is not None:
-        for model_name in OPENAI_MODELS:
+    if openai_clients:
+        for model_name, key_index, provider_client in _provider_attempts(
+            "OpenAI", OPENAI_MODELS, openai_clients
+        ):
             attempts.append((
                 "OpenAI",
                 model_name,
-                lambda model=model_name: _openai_token_stream(
-                    model, prompt, system_instruction, max_output_tokens
+                key_index,
+                lambda model=model_name, pool_client=provider_client: _openai_token_stream(
+                    pool_client, model, prompt, system_instruction, max_output_tokens
                 ),
             ))
     else:
         print("[AI-stream] Optional OpenAI fallback disabled or OPENAI_API_KEY missing.")
 
-    for provider, model_name, make_stream in attempts:
+    for provider, model_name, key_index, make_stream in attempts:
+        if _key_in_cooldown(provider, key_index):
+            continue
         yielded_here = 0
         try:
             print(f"[AI-stream] Trying {provider} model: {model_name}")
@@ -2709,6 +2841,8 @@ def generate_ai_response_stream(
         except Exception as error:
             last_error = error
             print(f"[AI-stream] {provider} failed: {model_name}: {error}")
+            if _is_quota_or_auth_error(error):
+                _mark_key_cooldown(provider, key_index)
             if yielded_here > 0:
                 # The next provider restarts the answer from scratch.
                 yield {"type": "restart"}
@@ -3122,9 +3256,11 @@ def detect_audio_language(file_bytes, mime_type):
     Returns a lowercase language name, or an empty string when the language
     cannot be determined (for example when the clip holds only music).
     """
-    for model_name in GEMINI_MODELS:
+    for model_name, key_index, gemini_client in _provider_attempts(
+        "Gemini", GEMINI_MODELS, gemini_clients
+    ):
         try:
-            response = client.models.generate_content(
+            response = gemini_client.models.generate_content(
                 model=model_name,
                 contents=[
                     types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
@@ -3166,6 +3302,8 @@ def detect_audio_language(file_bytes, mime_type):
             return name
         except Exception as error:
             print(f"[Transcription] Language detection failed ({model_name}):", error)
+            if _is_quota_or_auth_error(error):
+                _mark_key_cooldown("Gemini", key_index)
 
     return ""
 
@@ -3175,78 +3313,93 @@ def transcribe_with_gemini(file_bytes, mime_type, language_hint=None, filename="
 
     Small audio files are sent inline. Files larger than 20 MiB are uploaded
     through Gemini Files API first, avoiding oversized inline API requests.
-    The same uploaded file is reused across model retries and then deleted.
+    Uploads belong to the API key that created them, so when rotation moves
+    to the next key a large file is re-uploaded with that key and deleted
+    with the same key afterwards.
     """
     last_error = None
     prompt_text = build_transcription_prompt(language_hint)
-    uploaded_file = None
+    large_file = len(file_bytes) > 20 * 1024 * 1024
     temp_path = None
-    contents_audio = None
 
     try:
-        if len(file_bytes) > 20 * 1024 * 1024:
+        if large_file:
             suffix = os.path.splitext(filename)[1] or ".audio"
             with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
                 temp_file.write(file_bytes)
                 temp_path = temp_file.name
 
-            print(
-                f"[Transcription] Uploading large file ({len(file_bytes) / (1024 * 1024):.1f} MiB) "
-                "to Gemini Files API."
-            )
-            # Upload by path so the SDK can stream the file instead of placing
-            # the full payload into an inline generate_content request.
-            uploaded_file = client.files.upload(
-                file=temp_path,
-                config=types.UploadFileConfig(
-                    mime_type=mime_type,
-                    display_name=os.path.basename(filename),
-                ),
-            )
-            contents_audio = uploaded_file
-        else:
-            contents_audio = types.Part.from_bytes(
-                data=file_bytes,
-                mime_type=mime_type,
-            )
-
-        for model_name in GEMINI_MODELS:
-            try:
-                print(f"[Transcription] Trying Gemini model: {model_name}")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=[contents_audio, prompt_text],
-                    config=_gemini_generation_config(
-                        system_instruction=TRANSCRIPTION_SYSTEM_INSTRUCTION,
-                        temperature=0,
-                        max_output_tokens=8192,
-                    ),
-                )
-                candidate = (getattr(response, "text", "") or "").strip()
-                if candidate:
-                    print(f"[Transcription] Gemini succeeded: {model_name}")
-                    return candidate
-                print(f"[Transcription] Gemini model {model_name} returned an empty transcript; trying next model.")
-            except Exception as error:
-                last_error = error
-                print(f"[Transcription] Gemini model {model_name} failed: {error}")
+        for key_index, gemini_client in enumerate(gemini_clients):
+            if _key_in_cooldown("Gemini", key_index):
                 continue
+            uploaded_file = None
+            try:
+                if large_file:
+                    print(
+                        f"[Transcription] Uploading large file ({len(file_bytes) / (1024 * 1024):.1f} MiB) "
+                        "to Gemini Files API."
+                    )
+                    # Upload by path so the SDK can stream the file instead
+                    # of placing the full payload into an inline request.
+                    uploaded_file = gemini_client.files.upload(
+                        file=temp_path,
+                        config=types.UploadFileConfig(
+                            mime_type=mime_type,
+                            display_name=os.path.basename(filename),
+                        ),
+                    )
+                    contents_audio = uploaded_file
+                else:
+                    contents_audio = types.Part.from_bytes(
+                        data=file_bytes,
+                        mime_type=mime_type,
+                    )
+
+                for model_name in GEMINI_MODELS:
+                    try:
+                        print(f"[Transcription] Trying Gemini model: {model_name}")
+                        response = gemini_client.models.generate_content(
+                            model=model_name,
+                            contents=[contents_audio, prompt_text],
+                            config=_gemini_generation_config(
+                                system_instruction=TRANSCRIPTION_SYSTEM_INSTRUCTION,
+                                temperature=0,
+                                max_output_tokens=8192,
+                            ),
+                        )
+                        candidate = (getattr(response, "text", "") or "").strip()
+                        if candidate:
+                            print(f"[Transcription] Gemini succeeded: {model_name}")
+                            return candidate
+                        print(f"[Transcription] Gemini model {model_name} returned an empty transcript; trying next model.")
+                    except Exception as error:
+                        last_error = error
+                        print(f"[Transcription] Gemini model {model_name} failed: {error}")
+                        if _is_quota_or_auth_error(error):
+                            _mark_key_cooldown("Gemini", key_index)
+                            break
+            except Exception as error:
+                # The upload itself failed (e.g. quota): rotate to next key.
+                last_error = error
+                print(f"[Transcription] Gemini upload failed: {error}")
+                if _is_quota_or_auth_error(error):
+                    _mark_key_cooldown("Gemini", key_index)
+            finally:
+                if uploaded_file is not None:
+                    try:
+                        gemini_client.files.delete(name=uploaded_file.name)
+                    except Exception as cleanup_error:
+                        print("[Transcription] Could not delete temporary Gemini file:", cleanup_error)
 
         if last_error:
             raise last_error
         return ""
     finally:
-        if uploaded_file is not None:
-            try:
-                client.files.delete(name=uploaded_file.name)
-            except Exception as cleanup_error:
-                print("[Transcription] Could not delete temporary Gemini file:", cleanup_error)
         if temp_path and os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
             except OSError as cleanup_error:
                 print("[Transcription] Could not remove temporary upload:", cleanup_error)
-
 
 def groq_transcription_max_bytes():
     """Groq's per-file upload cap for transcription (25 MB on the free tier)."""
@@ -3255,7 +3408,7 @@ def groq_transcription_max_bytes():
 
 def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
     """Transcribe multilingual audio using Groq Whisper models."""
-    if groq_client is None:
+    if not groq_clients:
         return ""
 
     # Groq documents a 25 MB maximum upload for its free tier. Skip rather than
@@ -3271,10 +3424,12 @@ def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
     last_error = None
     prompt_text = build_transcription_prompt(language_hint)
     language_code = transcription_language_code(language_hint)
-    for model_name in GROQ_TRANSCRIPTION_MODELS:
+    for model_name, key_index, provider_client in _provider_attempts(
+        "Groq", GROQ_TRANSCRIPTION_MODELS, groq_clients
+    ):
         try:
             print(f"[Transcription] Trying Groq model: {model_name}")
-            transcription = groq_client.audio.transcriptions.create(
+            transcription = provider_client.audio.transcriptions.create(
                 model=model_name,
                 file=(filename, io.BytesIO(file_bytes), mime_type),
                 prompt=prompt_text[:800],
@@ -3289,6 +3444,8 @@ def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
         except Exception as error:
             last_error = error
             print(f"[Transcription] Groq model {model_name} failed: {error}")
+            if _is_quota_or_auth_error(error):
+                _mark_key_cooldown("Groq", key_index)
 
     if last_error:
         raise last_error
@@ -3297,15 +3454,17 @@ def transcribe_with_groq(file_bytes, filename, mime_type, language_hint=None):
 
 def transcribe_with_openai(file_bytes, filename, mime_type, language_hint=None):
     """Transcribe audio using OpenAI only when paid fallback is enabled."""
-    if openai_client is None:
+    if not openai_clients:
         return ""
     last_error = None
     prompt_text = build_transcription_prompt(language_hint)
     language_code = transcription_language_code(language_hint)
 
-    for model_name in TRANSCRIPTION_MODELS:
+    for model_name, key_index, provider_client in _provider_attempts(
+        "OpenAI", TRANSCRIPTION_MODELS, openai_clients
+    ):
         try:
-            transcription = openai_client.audio.transcriptions.create(
+            transcription = provider_client.audio.transcriptions.create(
                 model=model_name,
                 file=(filename, io.BytesIO(file_bytes), mime_type),
                 prompt=prompt_text,
@@ -3317,6 +3476,8 @@ def transcribe_with_openai(file_bytes, filename, mime_type, language_hint=None):
         except Exception as error:
             last_error = error
             print(f"[Transcription] OpenAI model {model_name} failed:", error)
+            if _is_quota_or_auth_error(error):
+                _mark_key_cooldown("OpenAI", key_index)
 
     if last_error:
         raise last_error
