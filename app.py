@@ -4333,12 +4333,14 @@ def process_material():
                     mime_type = IMAGE_MIME_TYPES[extension]
                     image_text = ""
                     last_image_error = None
-                    for model_name in GEMINI_MODELS[:2]:
+                    for model_name, key_index, gemini_client in _provider_attempts(
+                        "Gemini", GEMINI_MODELS[:2], gemini_clients
+                    ):
                         try:
                             image_text = extract_image_text(
                                 image_bytes=file_bytes,
                                 mime_type=mime_type,
-                                client=client,
+                                client=gemini_client,
                                 model_name=model_name
                             )
                             if image_text:
@@ -4346,6 +4348,8 @@ def process_material():
                         except Exception as error:
                             last_image_error = error
                             print(f"{model_name} failed for image {filename}: {error}")
+                            if _is_quota_or_auth_error(error):
+                                _mark_key_cooldown("Gemini", key_index)
                     if not image_text:
                         if last_image_error:
                             raise last_image_error
