@@ -531,7 +531,7 @@ def require_owner(route):
 # PLANS (Phase 2): the user's plan is read from Firestore users/{uid}
 # `plan` ("free" or "pro"; missing/invalid -> "free"). The env vars above
 # are the FREE plan limits; Pro limits are fixed product constants
-# (150 AI calls and 150 transcriptions/day). The feedback limit
+# (150 AI calls and 100 transcriptions/day). The feedback limit
 # is the same for every plan.
 # If Firestore is unavailable the plan lookup fails safe to "free" —
 # never fail open to unlimited.
@@ -560,13 +560,13 @@ AI_DETECTOR_DAILY_LIMIT = 2
 STUDY_PLANS_PER_DAY_FREE = 1
 
 # Plan -> (generation calls/day, transcriptions/day). The free
-# entry tracks the env-var limits above; Pro is fixed at 150/150 (the
+# entry tracks the env-var limits above; Pro is fixed at 150/100 (the
 # free limits no longer scale to Pro by a whole-number multiplier).
 # A transcription is one user-initiated run (run_id); Free also caps
 # each run at 2 minutes of audio (see FREE_TRANSCRIPTION_MINUTES_PER_RUN).
 _PLAN_LIMITS = {
     "free": (QUOTA_GENERATION_PER_DAY, QUOTA_TRANSCRIPTIONS_PER_DAY),
-    "pro": (150, 150),
+    "pro": (150, 100),
 }
 
 # Free-plan audio cap per transcription run, in minutes. Pro has no cap.
@@ -3521,7 +3521,7 @@ def transcribe_lecture():
 
         mime_type = resolve_audio_mime(filename, uploaded_file.mimetype)
 
-        # Daily transcription quota (one run/day Free, 150/day Pro).
+        # Daily transcription quota (one run/day Free, 100/day Pro).
         # The first call of a run reserves one transcription before
         # any provider call so an over-quota user never spends API
         # keys; later calls of the same run_id reserve nothing. The
