@@ -1452,7 +1452,7 @@ FRONTEND_ORIGINS = {
     origin.strip().rstrip("/")
     for origin in os.getenv(
         "FRONTEND_ORIGINS",
-        "https://studyque-ai.vercel.app,http://localhost:5173"
+        "https://studyque-ai.vercel.app"
     ).split(",")
     if origin.strip()
 }
@@ -1465,13 +1465,6 @@ VERCEL_PREVIEW_ORIGIN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# Local development servers run on a variety of ports.
-LOCALHOST_ORIGIN_PATTERN = re.compile(
-    r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    re.IGNORECASE
-)
-
-
 def is_allowed_origin(origin):
     if not origin:
         return False
@@ -1479,9 +1472,6 @@ def is_allowed_origin(origin):
     normalized = origin.rstrip("/")
 
     if normalized in FRONTEND_ORIGINS:
-        return True
-
-    if LOCALHOST_ORIGIN_PATTERN.fullmatch(normalized):
         return True
 
     return bool(VERCEL_PREVIEW_ORIGIN_PATTERN.fullmatch(normalized))
@@ -1493,7 +1483,6 @@ CORS(
         r"/api/*": {
             "origins": [
                 *FRONTEND_ORIGINS,
-                LOCALHOST_ORIGIN_PATTERN,
                 VERCEL_PREVIEW_ORIGIN_PATTERN
             ],
             "methods": ["GET", "POST", "OPTIONS"],
