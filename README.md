@@ -7,39 +7,6 @@ exports.
 
 Live: **https://studyque-backend.vercel.app**
 
-## What it does
-
-- **Transcription** (`POST /api/transcribe`) — audio/video upload (max
-  100 MB), transcribed with Groq Whisper first, then Gemini, then OpenAI
-  (paid fallback, off by default). Transcripts are cleaned and can be
-  rewritten into the language's native script.
-- **Study generation** — `POST /api/material` (extract text from
-  PDF/DOCX/PPTX/images), `POST /api/generate` (summary / explain),
-  `POST /api/flashcards`, `POST /api/test-concepts`, `POST /api/chat`
-  (RAG over the material), `POST /api/oral-exam`,
-  `POST /api/generate-pdf`.
-- **Feedback** (`POST /api/feedback`) — sends feedback email via Resend.
-- **Billing scaffolding** (`POST /api/billing/checkout`,
-  `POST /api/billing/webhook`) — Stripe Checkout + webhook. Inert while
-  the product is free-only (see below).
-
-AI provider chain: Groq → Gemini → OpenRouter (free models) → OpenAI
-(only if `ENABLE_OPENAI_FALLBACK=true`).
-
-## Authentication
-
-Every `/api/*` endpoint except `/api/test` requires a Firebase ID token:
-
-```
-Authorization: Bearer <idToken>
-```
-
-The backend verifies the token with Firebase Admin. Missing/invalid token
-→ `401`. If the server has no Firebase service account configured, every
-protected endpoint answers `503` (fail closed — the server never runs
-unauthenticated). `GET /api/auth/status` is a diagnostic that proves a
-token verifies; it also returns the caller's `plan`.
-
 ## Quotas and plans
 
 Usage is tracked in memory per Firebase UID (resets on cold start /
