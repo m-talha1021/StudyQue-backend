@@ -4012,7 +4012,7 @@ def verify_verification_otp():
             _otp_doc_ref(uid).delete()
         except Exception:
             pass
-        return _auth_error_response("This code has expired. Request a new one.", 400)
+        return _auth_error_response("This code has been expired. Request new code.", 400)
     attempts = int(data.get("attempts") or 0)
     if attempts >= OTP_MAX_ATTEMPTS:
         try:
